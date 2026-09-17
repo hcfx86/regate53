@@ -8,6 +8,22 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
+async-trait = "0.1"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hickory-net = "0.26"
+hickory-proto = "0.26"
+hickory-server = "0.26"
+humantime-serde = "1"
+reqwest = { version = "0.13", default-features = false }
+serde = { version = "1", features = ["derive"] }
+socket2 = "0.6"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio-util = "0.7"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = "0.3"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -19,3 +35,6 @@ pedantic = { level = "warn", priority = -1 }
 unwrap_used = "deny"
 expect_used = "warn"
 await_holding_lock = "deny"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "sync", "rt-multi-thread", "macros", "net", "time"] }

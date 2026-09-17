@@ -1,0 +1,38 @@
+# Example Regate53 configuration. Every setting is required.
+# Durations use humantime syntax: "500ms", "3s", "5m", "24h".
+
+[server]
+# Addresses to listen on, over both UDP and TCP.
+listen = ["0.0.0.0:30153", "[::]:30153"]
+# How long in-flight queries may take to finish on shutdown.
+shutdown_grace = "5s"
+
+[upstream]
+# Resolvers to forward queries to, tried in order.
+servers = ["8.8.8.8:53", "1.1.1.1:53"]
+# How long to wait for each resolver to answer.
+timeout = "2s"
+
+[cloudflare]
+# HTTPS feeds listing Cloudflare's IP ranges, one CIDR per line.
+ranges = ["https://www.cloudflare.com/ips-v4", "https://www.cloudflare.com/ips-v6"]
+refresh = "24h"
+
+[blocklist]
+# HTTPS feeds listing blocked IPs, one per line.
+feeds = ["https://hayahora.futbol/estado/blocked-any.txt"]
+refresh = "3m"
+
+[pool]
+# How many working Cloudflare edge IPs to keep.
+size = 8
+refresh = "5m"
+# Cloudflare-hosted name used as TLS SNI when probing edge IPs.
+probe_host = "cloudflare.com"
+probe_timeout = "3s"
+
+[resolver]
+# Upper bound on the TTL of rewritten answers.
+poisoned_ttl = "60s"
+# How many recently queried Cloudflare hostnames are kept warm.
+warm_set_size = 512
