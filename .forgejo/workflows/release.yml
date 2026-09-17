@@ -1,0 +1,19 @@
+# Thin wrapper around the shared reusable workflow -- see hcf-workflows for
+# the actual logic. Edit build_command/binary_path here if the build
+# changes; edit hcf-workflows for anything that should apply to every
+# hcf-zone project.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  call:
+    uses: hcf-zone/hcf-workflows/.forgejo/workflows/release.yml@v1.0.2
+    with:
+      runner_label: rust
+      build_command: cargo build --release --locked
+      binary_path: target/release/regate53
+    secrets: inherit

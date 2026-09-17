@@ -1,0 +1,12 @@
+# Thin wrapper around the shared reusable workflow -- see hcf-workflows for
+# the actual logic (identical for every hcf-zone project, no inputs).
+name: tag-on-merge
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  call:
+    uses: hcf-zone/hcf-workflows/.forgejo/workflows/tag-on-merge.yml@v1.0.2
+    secrets: inherit
