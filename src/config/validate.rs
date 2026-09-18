@@ -9,21 +9,22 @@ use tracing::trace;
 use super::Config;
 use super::error::{ConfigError, ErrorKind, Result};
 use super::file::{
-    BlocklistSection, CloudflareSection, ConfigFile, PoolSection, ResolverSection, ServerSection,
-    UpstreamSection,
+    BlocklistSection, CloudflareSection, ConfigFile, MetricsSection, PoolSection, ResolverSection,
+    ServerSection, UpstreamSection,
 };
 use crate::http::Url;
-use crate::{blocklist, cloudflare, pool, resolver, server, upstream};
+use crate::{blocklist, cloudflare, pool, resolver, server, telemetry, upstream};
 
-pub(super) fn validate(file: ConfigFile) -> Result<Config> {
+pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
     trace!("validating config");
     Ok(Config {
-        server: server_settings(file.server)?,
-        upstream: upstream_settings(file.upstream)?,
-        cloudflare: cloudflare_settings(file.cloudflare)?,
-        blocklist: blocklist_settings(file.blocklist)?,
-        pool: pool_settings(file.pool)?,
-        resolver: resolver_settings(file.resolver)?,
+        server: server_settings(config_file.server)?,
+        upstream: upstream_settings(config_file.upstream)?,
+        cloudflare: cloudflare_settings(config_file.cloudflare)?,
+        blocklist: blocklist_settings(config_file.blocklist)?,
+        pool: pool_settings(config_file.pool)?,
+        resolver: resolver_settings(config_file.resolver)?,
+        telemetry: telemetry_settings(config_file.metrics),
     })
 }
 
@@ -76,6 +77,13 @@ fn resolver_settings(section: ResolverSection) -> Result<resolver::Settings> {
     })
 }
 
+/// Serde has already parsed the one address; nothing is left to check.
+fn telemetry_settings(section: MetricsSection) -> telemetry::Settings {
+    telemetry::Settings {
+        listen: section.listen,
+    }
+}
+
 fn non_empty<T>(field: &str, values: Vec<T>) -> Result<Vec<T>> {
     if values.is_empty() {
         return Err(invalid(field, "must not be empty"));
@@ -105,9 +113,9 @@ fn https_urls(field: &str, urls: Vec<String>) -> Result<Vec<Url>> {
     non_empty(field, urls)?
         .iter()
         .enumerate()
-        .map(|(index, url)| {
+        .map(|(index, raw_url)| {
             let field = format!("{field}[{index}]");
-            let url: Url = url.parse().map_err(|source| ErrorKind::InvalidUrl {
+            let url: Url = raw_url.parse().map_err(|source| ErrorKind::InvalidUrl {
                 field: field.clone(),
                 source,
             })?;
@@ -137,8 +145,8 @@ mod tests {
     use crate::config::tests::{FIXTURE, edited};
     use crate::config::{Config, ConfigError};
 
-    fn rejection(toml: &str) -> (String, &'static str) {
-        match toml.parse::<Config>() {
+    fn rejection(toml_text: &str) -> (String, &'static str) {
+        match toml_text.parse::<Config>() {
             Err(ConfigError(ErrorKind::Invalid { field, reason })) => (field, reason),
             other => panic!("expected an invalid value, got {other:?}"),
         }
@@ -227,51 +235,51 @@ mod tests {
 
     #[test]
     fn rejects_empty_probe_host() {
-        let toml = edited(
+        let toml_text = edited(
             FIXTURE,
             r#"probe_host = "cloudflare.com""#,
             r#"probe_host = " ""#,
         );
         assert_eq!(
-            rejection(&toml),
+            rejection(&toml_text),
             ("pool.probe_host".to_owned(), "must not be empty")
         );
     }
 
     #[test]
     fn rejects_sub_second_rewritten_ttl() {
-        let toml = edited(
+        let toml_text = edited(
             FIXTURE,
             r#"rewritten_ttl = "60s""#,
             r#"rewritten_ttl = "500ms""#,
         );
         assert_eq!(
-            rejection(&toml),
+            rejection(&toml_text),
             ("resolver.rewritten_ttl".to_owned(), "must be at least 1s")
         );
     }
 
     #[test]
     fn rejects_non_https_url_by_index() {
-        let toml = edited(
+        let toml_text = edited(
             FIXTURE,
             "https://www.cloudflare.com/ips-v6",
             "http://www.cloudflare.com/ips-v6",
         );
         assert_eq!(
-            rejection(&toml),
+            rejection(&toml_text),
             ("cloudflare.ranges[1]".to_owned(), "must be an https URL")
         );
     }
 
     #[test]
     fn rejects_unparseable_url() {
-        let toml = edited(
+        let toml_text = edited(
             FIXTURE,
             "https://hayahora.futbol/estado/blocked-any.txt",
             "not a url",
         );
-        match toml.parse::<Config>() {
+        match toml_text.parse::<Config>() {
             Err(ConfigError(ErrorKind::InvalidUrl { field, .. })) => {
                 assert_eq!(field, "blocklist.feeds[0]");
             }

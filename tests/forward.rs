@@ -32,7 +32,12 @@ fn local(port: u16) -> SocketAddr {
 }
 
 /// `listen` and `servers` are TOML arrays.
-fn config_toml(listen: &str, servers: &str, upstream_timeout: &str) -> String {
+fn config_toml(
+    listen: &str,
+    servers: &str,
+    upstream_timeout: &str,
+    metrics_addr: SocketAddr,
+) -> String {
     format!(
         r#"
         [server]
@@ -60,6 +65,9 @@ fn config_toml(listen: &str, servers: &str, upstream_timeout: &str) -> String {
         [resolver]
         rewritten_ttl = "60s"
         warm_set_size = 512
+
+        [metrics]
+        listen = "{metrics_addr}"
         "#
     )
 }
@@ -73,16 +81,17 @@ fn servers(ports: &[u16]) -> String {
     format!("[{}]", addrs.join(", "))
 }
 
-struct Running {
-    addr: SocketAddr,
-    shutdown: oneshot::Sender<()>,
-    task: JoinHandle<()>,
+struct RunningForwarder {
+    dns_addr: SocketAddr,
+    metrics_addr: SocketAddr,
+    shutdown_tx: oneshot::Sender<()>,
+    run_task: JoinHandle<()>,
 }
 
-impl Running {
+impl RunningForwarder {
     async fn stop(self) {
-        self.shutdown.send(()).unwrap();
-        timeout(Duration::from_secs(5), self.task)
+        self.shutdown_tx.send(()).unwrap();
+        timeout(Duration::from_secs(5), self.run_task)
             .await
             .expect("run did not return after shutdown")
             .unwrap();
@@ -90,36 +99,48 @@ impl Running {
 }
 
 /// A forwarder listening on a free local port.
-async fn start(servers: &str, upstream_timeout: &str) -> Running {
-    let addr = local(free_port());
-    let config = config_toml(&format!(r#"["{addr}"]"#), servers, upstream_timeout);
-    start_with(&config, addr).await
+async fn start(servers: &str, upstream_timeout: &str) -> RunningForwarder {
+    let dns_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config = config_toml(
+        &format!(r#"["{dns_addr}"]"#),
+        servers,
+        upstream_timeout,
+        metrics_addr,
+    );
+    start_with(&config, dns_addr, metrics_addr).await
 }
 
-/// Returns once `ready` accepts TCP connections. Addresses are bound in the
-/// order listed, UDP before TCP, so `ready` must be the last one listed.
-async fn start_with(config: &str, ready: SocketAddr) -> Running {
-    let config: Config = config.parse().unwrap();
-    let (shutdown, rx) = oneshot::channel();
-    let task = tokio::spawn(async move {
+/// Returns once `ready_addr` accepts TCP connections. The metrics address is
+/// bound first, then the DNS addresses in the order listed, UDP before TCP,
+/// so `ready_addr` must be the last DNS address listed.
+async fn start_with(
+    config_text: &str,
+    ready_addr: SocketAddr,
+    metrics_addr: SocketAddr,
+) -> RunningForwarder {
+    let config: Config = config_text.parse().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let run_task = tokio::spawn(async move {
         regate53::run(config, async {
-            rx.await.ok();
+            shutdown_rx.await.ok();
         })
         .await
         .unwrap();
     });
 
     for _ in 0..50 {
-        if TcpStream::connect(ready).await.is_ok() {
-            return Running {
-                addr: ready,
-                shutdown,
-                task,
+        if TcpStream::connect(ready_addr).await.is_ok() {
+            return RunningForwarder {
+                dns_addr: ready_addr,
+                metrics_addr,
+                shutdown_tx,
+                run_task,
             };
         }
         sleep(Duration::from_millis(20)).await;
     }
-    panic!("server did not start listening on {ready}");
+    panic!("server did not start listening on {ready_addr}");
 }
 
 fn query(id: u16, name: &str) -> Message {
@@ -139,16 +160,18 @@ fn stub_answer(request: &Message) -> Message {
     response.metadata.recursion_available = true;
 
     let name = response.queries[0].name.clone();
-    let records = if name == Name::from_ascii(LARGE).unwrap() {
+    let record_count = if name == Name::from_ascii(LARGE).unwrap() {
         40
     } else {
         1
     };
-    for index in 0..records {
-        let addr = Ipv4Addr::new(192, 0, 2, u8::try_from(index).unwrap() + 1);
-        response
-            .answers
-            .push(Record::from_rdata(name.clone(), 60, RData::A(A(addr))));
+    for index in 0..record_count {
+        let answer_addr = Ipv4Addr::new(192, 0, 2, u8::try_from(index).unwrap() + 1);
+        response.answers.push(Record::from_rdata(
+            name.clone(),
+            60,
+            RData::A(A(answer_addr)),
+        ));
     }
     response
 }
@@ -168,24 +191,24 @@ fn spawn_failing_upstream(port: u16) -> JoinHandle<()> {
 }
 
 /// Serves `answer` over both UDP and TCP on `port`.
-fn spawn_upstream(port: u16, answer: fn(&Message) -> Message) -> JoinHandle<()> {
+fn spawn_upstream(port: u16, build_response: fn(&Message) -> Message) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let socket = UdpSocket::bind(local(port)).await.unwrap();
-        let listener = TcpListener::bind(local(port)).await.unwrap();
+        let udp_socket = UdpSocket::bind(local(port)).await.unwrap();
+        let tcp_listener = TcpListener::bind(local(port)).await.unwrap();
         let mut buf = vec![0_u8; 4096];
 
         loop {
             tokio::select! {
-                received = socket.recv_from(&mut buf) => {
+                received = udp_socket.recv_from(&mut buf) => {
                     let (len, from) = received.unwrap();
-                    let response = answer(&Message::from_vec(&buf[..len]).unwrap());
-                    socket.send_to(&response.to_vec().unwrap(), from).await.unwrap();
+                    let response = build_response(&Message::from_vec(&buf[..len]).unwrap());
+                    udp_socket.send_to(&response.to_vec().unwrap(), from).await.unwrap();
                 }
-                accepted = listener.accept() => {
+                accepted = tcp_listener.accept() => {
                     let (mut stream, _) = accepted.unwrap();
                     tokio::spawn(async move {
                         while let Some(request) = read_tcp_message(&mut stream).await {
-                            let response = answer(&request);
+                            let response = build_response(&request);
                             write_tcp_message(&mut stream, &response).await;
                         }
                     });
@@ -214,23 +237,68 @@ async fn write_tcp_message(stream: &mut TcpStream, message: &Message) {
 /// Panics if no reply comes within `wait`.
 async fn ask_udp(server: SocketAddr, request: &Message, wait: Duration) -> Message {
     // The client socket has to be of the same family as the server address.
-    let client = if server.is_ipv4() {
+    let client_addr = if server.is_ipv4() {
         "127.0.0.1:0"
     } else {
         "[::1]:0"
     };
-    let socket = UdpSocket::bind(client).await.unwrap();
-    socket
+    let client_socket = UdpSocket::bind(client_addr).await.unwrap();
+    client_socket
         .send_to(&request.to_vec().unwrap(), server)
         .await
         .unwrap();
 
     let mut buf = vec![0_u8; 4096];
-    let len = timeout(wait, socket.recv(&mut buf))
+    let len = timeout(wait, client_socket.recv(&mut buf))
         .await
         .unwrap_or_else(|_| panic!("no reply from {server} within {wait:?}"))
         .unwrap();
     Message::from_vec(&buf[..len]).unwrap()
+}
+
+/// The head and body of a plain HTTP/1.1 GET.
+async fn http_get(addr: SocketAddr, path: &str) -> (String, String) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+
+    let mut raw_response = String::new();
+    stream.read_to_string(&mut raw_response).await.unwrap();
+    let (head, body) = raw_response.split_once("\r\n\r\n").unwrap();
+    (head.to_owned(), body.to_owned())
+}
+
+async fn scrape(forwarder: &RunningForwarder) -> String {
+    http_get(forwarder.metrics_addr, "/metrics").await.1
+}
+
+/// Replies are recorded just after they're sent, so a scrape can race them.
+async fn scrape_until(forwarder: &RunningForwarder, is_ready: impl Fn(&str) -> bool) -> String {
+    for _ in 0..50 {
+        let scraped = scrape(forwarder).await;
+        if is_ready(&scraped) {
+            return scraped;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the expected metrics never appeared");
+}
+
+/// The value of the `name` series carrying all of `labels`, if scraped.
+fn sample(scraped: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    scraped.lines().find_map(|line| {
+        let (series, value) = line.rsplit_once(' ')?;
+        let series_labels = series
+            .strip_prefix(name)?
+            .strip_prefix('{')?
+            .strip_suffix('}')?;
+        let has_all = labels.iter().all(|(key, expected)| {
+            series_labels
+                .split(',')
+                .any(|pair| pair == format!(r#"{key}="{expected}""#))
+        });
+        if has_all { value.parse().ok() } else { None }
+    })
 }
 
 async fn ask_tcp(server: SocketAddr, request: &Message) -> Message {
@@ -241,12 +309,12 @@ async fn ask_tcp(server: SocketAddr, request: &Message) -> Message {
 
 #[tokio::test]
 async fn forwards_queries_and_shuts_down_cleanly() {
-    let upstream = free_port();
-    let stub = spawn_stub_upstream(upstream);
-    let running = start(&servers(&[upstream]), "2s").await;
+    let upstream_port = free_port();
+    let stub_upstream = spawn_stub_upstream(upstream_port);
+    let forwarder = start(&servers(&[upstream_port]), "2s").await;
 
     let request = query(0x4242, SMALL);
-    let reply = ask_udp(running.addr, &request, Duration::from_secs(1)).await;
+    let reply = ask_udp(forwarder.dns_addr, &request, Duration::from_secs(1)).await;
 
     assert_eq!(reply.metadata.id, 0x4242);
     assert_eq!(reply.queries, request.queries);
@@ -257,104 +325,110 @@ async fn forwards_queries_and_shuts_down_cleanly() {
 
     // All 40 records arriving proves TCP was used end to end.
     let request = query(0x4243, LARGE);
-    let reply = ask_tcp(running.addr, &request).await;
+    let reply = ask_tcp(forwarder.dns_addr, &request).await;
 
     assert_eq!(reply.metadata.id, 0x4243);
     assert_eq!(reply.answers.len(), 40);
     assert!(!reply.metadata.truncation);
 
-    running.stop().await;
-    stub.abort();
+    forwarder.stop().await;
+    stub_upstream.abort();
 }
 
 #[tokio::test]
 async fn answers_servfail_when_no_upstream_responds() {
     // Nothing listens on the upstream port; the short timeout keeps this fast.
-    let running = start(&servers(&[free_port()]), "300ms").await;
+    let forwarder = start(&servers(&[free_port()]), "300ms").await;
 
-    let reply = ask_udp(running.addr, &query(1, SMALL), Duration::from_secs(2)).await;
+    let reply = ask_udp(forwarder.dns_addr, &query(1, SMALL), Duration::from_secs(2)).await;
 
     assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
     // Even a failed reply reports that this server recurses.
     assert!(reply.metadata.recursion_available);
     assert_eq!(reply.metadata.id, 1);
 
-    running.stop().await;
+    forwarder.stop().await;
 }
 
 /// On Linux, `[::]` also claims IPv4 unless `IPV6_V6ONLY` is set, which
 /// would stop `0.0.0.0` binding alongside it.
 #[tokio::test]
 async fn listens_on_both_wildcard_addresses() {
-    let upstream = free_port();
-    let stub = spawn_stub_upstream(upstream);
+    let upstream_port = free_port();
+    let stub_upstream = spawn_stub_upstream(upstream_port);
     let port = free_port();
     let ipv6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let metrics_addr = local(free_port());
     let config = config_toml(
         &format!(r#"["0.0.0.0:{port}", "[::]:{port}"]"#),
-        &servers(&[upstream]),
+        &servers(&[upstream_port]),
         "2s",
+        metrics_addr,
     );
-    let running = start_with(&config, ipv6).await;
+    let forwarder = start_with(&config, ipv6, metrics_addr).await;
 
     for server in [local(port), ipv6] {
         let reply = ask_udp(server, &query(0x5151, SMALL), Duration::from_secs(1)).await;
         assert_eq!(reply.answers.len(), 1, "no answer over {server}");
     }
 
-    running.stop().await;
-    stub.abort();
+    forwarder.stop().await;
+    stub_upstream.abort();
 }
 
 #[tokio::test]
 async fn tries_the_next_server_when_one_reports_servfail() {
     let failing_port = free_port();
     let answering_port = free_port();
-    let failing = spawn_failing_upstream(failing_port);
-    let answering = spawn_stub_upstream(answering_port);
-    let running = start(&servers(&[failing_port, answering_port]), "2s").await;
+    let failing_upstream = spawn_failing_upstream(failing_port);
+    let answering_upstream = spawn_stub_upstream(answering_port);
+    let forwarder = start(&servers(&[failing_port, answering_port]), "2s").await;
 
-    let reply = ask_udp(running.addr, &query(0x6161, SMALL), Duration::from_secs(1)).await;
+    let reply = ask_udp(
+        forwarder.dns_addr,
+        &query(0x6161, SMALL),
+        Duration::from_secs(1),
+    )
+    .await;
 
     assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
     assert_eq!(reply.answers.len(), 1);
 
-    running.stop().await;
-    failing.abort();
-    answering.abort();
+    forwarder.stop().await;
+    failing_upstream.abort();
+    answering_upstream.abort();
 }
 
 #[tokio::test]
 async fn passes_a_failure_through_when_every_server_reports_one() {
-    let first = free_port();
-    let second = free_port();
-    let failing = spawn_failing_upstream(first);
-    let also_failing = spawn_failing_upstream(second);
-    let running = start(&servers(&[first, second]), "2s").await;
+    let first_port = free_port();
+    let second_port = free_port();
+    let failing_upstream = spawn_failing_upstream(first_port);
+    let second_failing_upstream = spawn_failing_upstream(second_port);
+    let forwarder = start(&servers(&[first_port, second_port]), "2s").await;
 
     let request = query(0x6262, SMALL);
-    let reply = ask_udp(running.addr, &request, Duration::from_secs(1)).await;
+    let reply = ask_udp(forwarder.dns_addr, &request, Duration::from_secs(1)).await;
 
     assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
     assert_eq!(reply.metadata.id, 0x6262);
     assert_eq!(reply.queries, request.queries);
 
-    running.stop().await;
-    failing.abort();
-    also_failing.abort();
+    forwarder.stop().await;
+    failing_upstream.abort();
+    second_failing_upstream.abort();
 }
 
 /// The timeout bounds each attempt, so two dead servers cost two timeouts.
-/// See "Upstream timeouts and the latency budget" in DESIGN.md.
 #[tokio::test]
 async fn tries_every_server_within_the_latency_budget() {
     const TIMEOUT: Duration = Duration::from_millis(200);
 
     // Nothing is listening on either upstream port.
-    let running = start(&servers(&[free_port(), free_port()]), "200ms").await;
+    let forwarder = start(&servers(&[free_port(), free_port()]), "200ms").await;
 
     let started = Instant::now();
-    let reply = ask_udp(running.addr, &query(2, SMALL), Duration::from_secs(3)).await;
+    let reply = ask_udp(forwarder.dns_addr, &query(2, SMALL), Duration::from_secs(3)).await;
     let elapsed = started.elapsed();
 
     assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
@@ -368,25 +442,25 @@ async fn tries_every_server_within_the_latency_budget() {
         "two attempts should not take {elapsed:?}"
     );
 
-    running.stop().await;
+    forwarder.stop().await;
 }
 
 /// hickory aborts in-flight queries instead of draining them, so shutdown
-/// is prompt. See "Task lifecycle and shutdown" in DESIGN.md.
+/// is prompt.
 #[tokio::test]
 async fn shutdown_does_not_wait_for_in_flight_queries() {
     // Nothing answers upstream, so the query stays in flight for the full 5s.
-    let running = start(&servers(&[free_port()]), "5s").await;
+    let forwarder = start(&servers(&[free_port()]), "5s").await;
 
-    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    client
-        .send_to(&query(1, SMALL).to_vec().unwrap(), running.addr)
+    let client_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client_socket
+        .send_to(&query(1, SMALL).to_vec().unwrap(), forwarder.dns_addr)
         .await
         .unwrap();
     sleep(Duration::from_millis(100)).await;
 
     let started = Instant::now();
-    running.stop().await;
+    forwarder.stop().await;
     let elapsed = started.elapsed();
 
     assert!(
@@ -401,17 +475,24 @@ async fn shutdown_does_not_wait_for_in_flight_queries() {
 async fn closes_idle_tcp_connections() {
     const IDLE_TIMEOUT: Duration = Duration::from_millis(200);
 
-    let addr = local(free_port());
-    let config = config_toml(&format!(r#"["{addr}"]"#), &servers(&[free_port()]), "2s").replace(
+    let dns_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config = config_toml(
+        &format!(r#"["{dns_addr}"]"#),
+        &servers(&[free_port()]),
+        "2s",
+        metrics_addr,
+    )
+    .replace(
         r#"tcp_idle_timeout = "5s""#,
         r#"tcp_idle_timeout = "200ms""#,
     );
-    let running = start_with(&config, addr).await;
+    let forwarder = start_with(&config, dns_addr, metrics_addr).await;
 
-    let mut idle = TcpStream::connect(addr).await.unwrap();
+    let mut idle_connection = TcpStream::connect(dns_addr).await.unwrap();
     let started = Instant::now();
     let mut buf = [0_u8; 1];
-    let read = timeout(Duration::from_secs(2), idle.read(&mut buf))
+    let read = timeout(Duration::from_secs(2), idle_connection.read(&mut buf))
         .await
         .expect("the idle connection was not closed");
 
@@ -426,5 +507,111 @@ async fn closes_idle_tcp_connections() {
         started.elapsed()
     );
 
-    running.stop().await;
+    forwarder.stop().await;
+}
+
+/// hickory's series showing up proves both record into the one recorder,
+/// which needs matching `metrics` major versions.
+#[tokio::test]
+async fn serves_metrics() {
+    let upstream_port = free_port();
+    let stub_upstream = spawn_stub_upstream(upstream_port);
+    let forwarder = start(&servers(&[upstream_port]), "2s").await;
+    ask_udp(forwarder.dns_addr, &query(1, SMALL), Duration::from_secs(1)).await;
+
+    let (head, body) = http_get(forwarder.metrics_addr, "/metrics").await;
+
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(
+        head.to_lowercase()
+            .contains("content-type: text/plain; version=0.0.4"),
+        "{head}"
+    );
+    assert!(body.contains("regate53_build_info{version="), "{body}");
+    assert!(body.contains("hickory_response_codes_total"), "{body}");
+
+    let (head, _) = http_get(forwarder.metrics_addr, "/").await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+
+    forwarder.stop().await;
+    stub_upstream.abort();
+}
+
+/// One query walks every outcome: a dead resolver, one answering SERVFAIL,
+/// then one that answers.
+#[tokio::test]
+async fn records_every_upstream_attempt_by_outcome() {
+    let dead = free_port();
+    let failing_port = free_port();
+    let answering_port = free_port();
+    let failing_upstream = spawn_failing_upstream(failing_port);
+    let answering_upstream = spawn_stub_upstream(answering_port);
+    let forwarder = start(&servers(&[dead, failing_port, answering_port]), "300ms").await;
+
+    ask_udp(forwarder.dns_addr, &query(1, SMALL), Duration::from_secs(2)).await;
+    let scraped = scrape(&forwarder).await;
+
+    for (port, outcome) in [
+        (dead, "timeout"),
+        (failing_port, "failure_code"),
+        (answering_port, "answered"),
+    ] {
+        let server = local(port).to_string();
+        let labels = [
+            ("server", server.as_str()),
+            ("transport", "udp"),
+            ("outcome", outcome),
+        ];
+        assert_eq!(
+            sample(&scraped, "regate53_upstream_requests_total", &labels),
+            Some(1.0),
+            "{outcome}"
+        );
+        assert_eq!(
+            sample(
+                &scraped,
+                "regate53_upstream_duration_seconds_count",
+                &labels[..2]
+            ),
+            Some(1.0),
+            "{outcome}"
+        );
+    }
+
+    forwarder.stop().await;
+    failing_upstream.abort();
+    answering_upstream.abort();
+}
+
+/// These series carry no per-test label and every test adds to them, so
+/// only their presence is checked.
+#[tokio::test]
+async fn records_replies_and_exhausted_upstreams() {
+    let expected: [(&str, &[(&str, &str)]); 3] = [
+        (
+            "regate53_responses_total",
+            &[("transport", "udp"), ("rcode", "servfail")],
+        ),
+        (
+            "regate53_query_duration_seconds_count",
+            &[("transport", "udp")],
+        ),
+        ("regate53_upstream_exhausted_total", &[("transport", "udp")]),
+    ];
+    // Nothing listens upstream, so the reply is SERVFAIL.
+    let forwarder = start(&servers(&[free_port()]), "300ms").await;
+
+    ask_udp(forwarder.dns_addr, &query(1, SMALL), Duration::from_secs(2)).await;
+    let scraped = scrape_until(&forwarder, |scraped| {
+        expected
+            .iter()
+            .all(|(name, labels)| sample(scraped, name, labels).is_some())
+    })
+    .await;
+
+    for (name, labels) in expected {
+        assert!(sample(&scraped, name, labels).is_some(), "{name}");
+    }
+
+    forwarder.stop().await;
 }

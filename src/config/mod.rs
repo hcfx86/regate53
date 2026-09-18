@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use tracing::debug;
 
-use crate::{blocklist, cloudflare, pool, resolver, server, upstream};
+use crate::{blocklist, cloudflare, pool, resolver, server, telemetry, upstream};
 
 pub use error::ConfigError;
 use error::ErrorKind;
@@ -35,6 +35,7 @@ pub struct Config {
     #[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
     pool: pool::Settings,
     resolver: resolver::Settings,
+    telemetry: telemetry::Settings,
 }
 
 impl Config {
@@ -47,11 +48,11 @@ impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         debug!(path = %path.display(), "reading config file");
-        let text = fs::read_to_string(path).map_err(|source| ErrorKind::Read {
+        let toml_text = fs::read_to_string(path).map_err(|source| ErrorKind::Read {
             path: path.to_owned(),
             source,
         })?;
-        text.parse().map_err(|ConfigError(source)| {
+        toml_text.parse().map_err(|ConfigError(source)| {
             ErrorKind::File {
                 path: path.to_owned(),
                 source: Box::new(source),
@@ -94,14 +95,18 @@ impl Config {
     pub(crate) fn resolver(&self) -> &resolver::Settings {
         &self.resolver
     }
+
+    pub(crate) fn telemetry(&self) -> &telemetry::Settings {
+        &self.telemetry
+    }
 }
 
 impl FromStr for Config {
     type Err = ConfigError;
 
     /// Parses and validates a TOML config.
-    fn from_str(toml: &str) -> Result<Self> {
-        let file = toml::from_str(toml).map_err(|source| ErrorKind::Parse { source })?;
+    fn from_str(toml_text: &str) -> Result<Self> {
+        let file = toml::from_str(toml_text).map_err(|source| ErrorKind::Parse { source })?;
         validate::validate(file)
     }
 }
@@ -144,17 +149,24 @@ probe_timeout = "3s"
 [resolver]
 rewritten_ttl = "60s"
 warm_set_size = 512
+
+[metrics]
+listen = "127.0.0.1:30154"
 "#;
 
     /// `from` must occur exactly once, so a stale edit fails instead of
     /// silently changing nothing.
-    pub(super) fn edited(toml: &str, from: &str, to: &str) -> String {
-        assert_eq!(toml.matches(from).count(), 1, "`{from}` must occur once");
-        toml.replace(from, to)
+    pub(super) fn edited(toml_text: &str, from: &str, to: &str) -> String {
+        assert_eq!(
+            toml_text.matches(from).count(),
+            1,
+            "`{from}` must occur once"
+        );
+        toml_text.replace(from, to)
     }
 
-    fn parse_error(toml: &str) -> String {
-        match toml.parse::<Config>() {
+    fn parse_error(toml_text: &str) -> String {
+        match toml_text.parse::<Config>() {
             Err(ConfigError(ErrorKind::Parse { source })) => source.to_string(),
             other => panic!("expected a parse error, got {other:?}"),
         }
@@ -223,36 +235,42 @@ warm_set_size = 512
                 warm_set_size: NonZeroUsize::new(512).unwrap(),
             }
         );
+        assert_eq!(
+            config.telemetry(),
+            &telemetry::Settings {
+                listen: "127.0.0.1:30154".parse().unwrap(),
+            }
+        );
     }
 
     #[test]
     fn rejects_unknown_key() {
-        let toml = edited(FIXTURE, "size = 8", "size = 8\nsise = 8");
-        assert!(parse_error(&toml).contains("unknown field `sise`"));
+        let toml_text = edited(FIXTURE, "size = 8", "size = 8\nsise = 8");
+        assert!(parse_error(&toml_text).contains("unknown field `sise`"));
     }
 
     #[test]
     fn rejects_missing_key() {
-        let toml = edited(FIXTURE, "timeout = \"2s\"\n", "");
-        assert!(parse_error(&toml).contains("missing field `timeout`"));
+        let toml_text = edited(FIXTURE, "timeout = \"2s\"\n", "");
+        assert!(parse_error(&toml_text).contains("missing field `timeout`"));
     }
 
     #[test]
     fn rejects_misspelled_section() {
-        let toml = edited(FIXTURE, "[resolver]", "[resolverr]");
-        assert!(parse_error(&toml).contains("resolverr"));
+        let toml_text = edited(FIXTURE, "[resolver]", "[resolverr]");
+        assert!(parse_error(&toml_text).contains("resolverr"));
     }
 
     #[test]
     fn rejects_unparseable_socket_address() {
-        let toml = edited(FIXTURE, "\"8.8.8.8:53\"", "\"8.8.8.8\"");
-        parse_error(&toml);
+        let toml_text = edited(FIXTURE, "\"8.8.8.8:53\"", "\"8.8.8.8\"");
+        parse_error(&toml_text);
     }
 
     #[test]
     fn rejects_unparseable_duration() {
-        let toml = edited(FIXTURE, "refresh = \"3m\"", "refresh = \"3 fortnights\"");
-        parse_error(&toml);
+        let toml_text = edited(FIXTURE, "refresh = \"3m\"", "refresh = \"3 fortnights\"");
+        parse_error(&toml_text);
     }
 
     #[test]

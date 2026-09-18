@@ -39,3 +39,7 @@ probe_timeout = "3s"
 rewritten_ttl = "60s"
 # How many recently queried Cloudflare hostnames are kept warm.
 warm_set_size = 512
+
+[metrics]
+# Where Prometheus scrapes GET /metrics. Keep it off public interfaces.
+listen = "127.0.0.1:30154"

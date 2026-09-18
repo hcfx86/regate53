@@ -13,8 +13,13 @@ clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hickory-net = "0.26"
 hickory-proto = "0.26"
-hickory-server = "0.26"
+hickory-server = { version = "0.26", features = ["metrics"] }
+http-body-util = "0.1"
 humantime-serde = "1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18", default-features = false }
 reqwest = { version = "0.13", default-features = false }
 serde = { version = "1", features = ["derive"] }
 socket2 = "0.6"

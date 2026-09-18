@@ -17,6 +17,7 @@ pub(super) struct ConfigFile {
     pub(super) blocklist: BlocklistSection,
     pub(super) pool: PoolSection,
     pub(super) resolver: ResolverSection,
+    pub(super) metrics: MetricsSection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,4 +69,10 @@ pub(super) struct ResolverSection {
     #[serde(with = "humantime_serde")]
     pub(super) rewritten_ttl: Duration,
     pub(super) warm_set_size: usize,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MetricsSection {
+    pub(super) listen: SocketAddr,
 }

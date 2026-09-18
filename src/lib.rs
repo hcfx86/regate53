@@ -9,6 +9,7 @@ mod http;
 mod pool;
 mod resolver;
 mod server;
+mod telemetry;
 mod upstream;
 
 pub use app::run;

@@ -1,11 +1,14 @@
-use std::io::{self, IsTerminal};
+mod logging;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, ValueEnum};
+use clap::Parser;
 use regate53::{Config, ErrorChain};
 use tokio::signal::unix::{SignalKind, signal};
-use tracing::{Level, error, info};
+use tracing::{error, info};
+
+use crate::logging::LogLevel;
 
 /// The version reported by `git describe`, embedded by `build.rs`.
 const VERSION: &str = env!("GIT_VERSION");
@@ -23,36 +26,11 @@ struct Cli {
     log_level: LogLevel,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum LogLevel {
-    Trace,
-    Debug,
-    Info,
-    Warn,
-    Error,
-}
-
-impl From<LogLevel> for Level {
-    fn from(level: LogLevel) -> Self {
-        match level {
-            LogLevel::Trace => Self::TRACE,
-            LogLevel::Debug => Self::DEBUG,
-            LogLevel::Info => Self::INFO,
-            LogLevel::Warn => Self::WARN,
-            LogLevel::Error => Self::ERROR,
-        }
-    }
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    tracing_subscriber::fmt()
-        .with_max_level(Level::from(cli.log_level))
-        .with_writer(io::stderr)
-        .with_ansi(io::stderr().is_terminal())
-        .init();
+    logging::init(cli.log_level);
 
     info!(version = %VERSION, "starting regate53");
 
@@ -70,13 +48,14 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    info!("stopped");
     ExitCode::SUCCESS
 }
 
 /// Resolves on SIGINT or SIGTERM, whichever arrives first.
 async fn shutdown() {
-    let mut terminate = match signal(SignalKind::terminate()) {
-        Ok(terminate) => terminate,
+    let mut sigterm = match signal(SignalKind::terminate()) {
+        Ok(sigterm) => sigterm,
         Err(err) => {
             // SIGINT still works, but the service manager can't stop us cleanly.
             error!(error = %ErrorChain(&err), "failed to listen for SIGTERM");
@@ -89,6 +68,6 @@ async fn shutdown() {
             Ok(()) => info!(signal = %"SIGINT", "received shutdown signal"),
             Err(err) => error!(error = %ErrorChain(&err), "failed to listen for SIGINT"),
         },
-        _ = terminate.recv() => info!(signal = %"SIGTERM", "received shutdown signal"),
+        _ = sigterm.recv() => info!(signal = %"SIGTERM", "received shutdown signal"),
     }
 }

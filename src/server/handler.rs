@@ -1,13 +1,15 @@
 use std::iter;
 use std::sync::Arc;
+use std::time::Instant;
 
 use hickory_net::runtime::Time;
 use hickory_net::xfer::Protocol;
 use hickory_proto::op::{Header, HeaderCounts, Message, Metadata, ResponseCode};
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponseBuilder;
-use tracing::{debug, warn};
+use tracing::{Instrument, Span, debug, info_span, trace, warn};
 
+use super::metrics;
 use crate::error::ErrorChain;
 use crate::resolver::{Forward, Resolver, Transport};
 
@@ -29,6 +31,7 @@ impl<F> Clone for Handler<F> {
 
 impl<F: Forward> Handler<F> {
     pub(super) fn new(resolver: Resolver<F>) -> Self {
+        metrics::describe();
         Self {
             resolver: Arc::new(resolver),
         }
@@ -39,6 +42,30 @@ impl<F: Forward> Handler<F> {
 #[async_trait::async_trait]
 impl<F: Forward> RequestHandler for Handler<F> {
     async fn handle_request<R: ResponseHandler, T: Time>(
+        &self,
+        request: &Request,
+        response_handle: R,
+    ) -> ResponseInfo {
+        async {
+            let started = Instant::now();
+            let response_info = self.answer(request, response_handle).await;
+            let elapsed = started.elapsed();
+            metrics::reply(request.protocol(), response_info.response_code, elapsed);
+            debug!(
+                code = ?response_info.response_code,
+                answers = response_info.counts().answers,
+                ?elapsed,
+                "answered query"
+            );
+            response_info
+        }
+        .instrument(query_span(request))
+        .await
+    }
+}
+
+impl<F: Forward> Handler<F> {
+    async fn answer<R: ResponseHandler>(
         &self,
         request: &Request,
         mut response_handle: R,
@@ -58,8 +85,8 @@ impl<F: Forward> RequestHandler for Handler<F> {
             }
         };
 
-        let response = match self.resolver.resolve(&query, transport).await {
-            Ok(response) => response,
+        let resolved_message = match self.resolver.resolve(&query, transport).await {
+            Ok(resolved_message) => resolved_message,
             Err(err) => {
                 warn!(error = %ErrorChain(&err), "failed to resolve query");
                 return send_error(request, ResponseCode::ServFail, response_handle).await;
@@ -67,21 +94,26 @@ impl<F: Forward> RequestHandler for Handler<F> {
         };
 
         // The question comes from `request`, but the ID and flags from
-        // `response`, so `resolver` must already have fixed those up.
-        let mut builder = MessageResponseBuilder::from_message_request(request);
-        if let Some(edns) = response.edns.as_ref() {
-            builder.edns(edns);
+        // `resolved_message`, so `resolver` must already have fixed those up.
+        let mut reply_builder = MessageResponseBuilder::from_message_request(request);
+        if let Some(edns) = resolved_message.edns.as_ref() {
+            reply_builder.edns(edns);
         }
-        let message = builder.build(
-            response.metadata,
-            response.answers.iter(),
-            response.authorities.iter(),
+        let reply = reply_builder.build(
+            resolved_message.metadata,
+            resolved_message.answers.iter(),
+            resolved_message.authorities.iter(),
             iter::empty(),
-            response.additionals.iter(),
+            resolved_message.additionals.iter(),
         );
 
-        match response_handle.send_response(message).await {
-            Ok(info) => info,
+        trace!(
+            code = ?resolved_message.metadata.response_code,
+            answers = resolved_message.answers.len(),
+            "sending reply"
+        );
+        match response_handle.send_response(reply).await {
+            Ok(response_info) => response_info,
             Err(source) => {
                 warn!(error = %ErrorChain(&source), "failed to send response");
                 unsent_reply_info(request, ResponseCode::ServFail)
@@ -98,10 +130,24 @@ fn transport(request: &Request) -> Option<Transport> {
         Protocol::Tcp => Some(Transport::Tcp),
         other => {
             // Unreachable while only UDP and TCP listeners are registered.
-            warn!(?other, "query arrived over an unsupported protocol");
+            warn!(transport = %other, "query arrived over an unsupported protocol");
             None
         }
     }
+}
+
+/// Every event logged while answering carries the query, upstream warnings
+/// included.
+fn query_span(request: &Request) -> Span {
+    let question = request.queries.queries().first();
+    info_span!(
+        "query",
+        client = %request.src(),
+        transport = %request.protocol(),
+        id = request.metadata.id,
+        name = question.map(|question| tracing::field::display(question.name())),
+        qtype = question.map(|question| tracing::field::display(question.query_type())),
+    )
 }
 
 /// Replies with `code` and no records.
@@ -112,21 +158,22 @@ async fn send_error<R: ResponseHandler>(
     code: ResponseCode,
     mut response_handle: R,
 ) -> ResponseInfo {
-    let mut metadata = Metadata::response_from_request(&request.metadata);
-    metadata.response_code = code;
-    metadata.recursion_available = true;
+    let mut reply_metadata = Metadata::response_from_request(&request.metadata);
+    reply_metadata.response_code = code;
+    reply_metadata.recursion_available = true;
 
-    let message = MessageResponseBuilder::from_message_request(request).build(
-        metadata,
+    trace!(?code, "sending error reply");
+    let reply = MessageResponseBuilder::from_message_request(request).build(
+        reply_metadata,
         iter::empty(),
         iter::empty(),
         iter::empty(),
         iter::empty(),
     );
-    match response_handle.send_response(message).await {
-        Ok(info) => info,
+    match response_handle.send_response(reply).await {
+        Ok(response_info) => response_info,
         Err(source) => {
-            warn!(error = %ErrorChain(&source), code = %code, "failed to send error response");
+            warn!(error = %ErrorChain(&source), ?code, "failed to send error response");
             unsent_reply_info(request, code)
         }
     }
@@ -134,10 +181,10 @@ async fn send_error<R: ResponseHandler>(
 
 /// What to report when the reply could not even be sent.
 fn unsent_reply_info(request: &Request, code: ResponseCode) -> ResponseInfo {
-    let mut metadata = Metadata::response_from_request(&request.metadata);
-    metadata.response_code = code;
+    let mut reply_metadata = Metadata::response_from_request(&request.metadata);
+    reply_metadata.response_code = code;
     ResponseInfo::from(Header {
-        metadata,
+        metadata: reply_metadata,
         counts: HeaderCounts::default(),
     })
 }

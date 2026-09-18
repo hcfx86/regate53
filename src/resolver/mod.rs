@@ -60,12 +60,15 @@ pub(crate) struct Resolver<F> {
         reason = "read once the cache and the rewrite step are built"
     )]
     settings: Settings,
-    forward: F,
+    forwarder: F,
 }
 
 impl<F: Forward> Resolver<F> {
-    pub(crate) fn new(settings: Settings, forward: F) -> Self {
-        Self { settings, forward }
+    pub(crate) fn new(settings: Settings, forwarder: F) -> Self {
+        Self {
+            settings,
+            forwarder,
+        }
     }
 
     /// Answers `query`, which arrived over `transport`.
@@ -75,8 +78,8 @@ impl<F: Forward> Resolver<F> {
     /// Fails only if the query could not be forwarded; answers such as
     /// NXDOMAIN are successes.
     pub(crate) async fn resolve(&self, query: &Message, transport: Transport) -> Result<Message> {
-        let mut response = self
-            .forward
+        let mut reply = self
+            .forwarder
             .forward(query, transport)
             .await
             .map_err(|source| ResolverError::Forward {
@@ -85,12 +88,12 @@ impl<F: Forward> Resolver<F> {
 
         // Upstream used its own ID, and the cache will replay answers to other
         // requests, so the reply is matched to its request here, not in `server`.
-        response.metadata.id = query.metadata.id;
-        response.queries.clone_from(&query.queries);
-        response.metadata.recursion_desired = query.metadata.recursion_desired;
-        response.metadata.recursion_available = true;
+        reply.metadata.id = query.metadata.id;
+        reply.queries.clone_from(&query.queries);
+        reply.metadata.recursion_desired = query.metadata.recursion_desired;
+        reply.metadata.recursion_available = true;
 
-        Ok(response)
+        Ok(reply)
     }
 }
 
@@ -251,7 +254,7 @@ mod tests {
         }
 
         assert_eq!(
-            *resolver.forward.0.lock().unwrap(),
+            *resolver.forwarder.0.lock().unwrap(),
             [Transport::Udp, Transport::Tcp]
         );
     }

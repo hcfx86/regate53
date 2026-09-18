@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::error::{Error, ErrorKind};
 use crate::resolver::Resolver;
 use crate::server;
+use crate::telemetry::Endpoint;
 use crate::upstream::Upstream;
 use tasks::Tasks;
 
@@ -19,26 +20,36 @@ use tasks::Tasks;
 ///
 /// # Errors
 ///
-/// Fails if a listener cannot be bound, or if a task exits or panics while
-/// the server is meant to be running.
+/// Fails if the metrics recorder can't be installed, if a DNS or metrics
+/// listener can't be bound, or if a task exits or panics while the server
+/// is meant to be running.
 pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
+    // First, so the recorder is installed before any module records.
+    let metrics_endpoint = Endpoint::bind(*config.telemetry()).map_err(ErrorKind::Telemetry)?;
     let upstream = Upstream::new(config.upstream().clone());
     let resolver = Resolver::new(config.resolver().clone(), upstream);
     let listeners = server::bind(config.server().clone(), resolver).map_err(ErrorKind::Server)?;
 
-    let cancel = CancellationToken::new();
+    let cancel_token = CancellationToken::new();
     let mut tasks = Tasks::new();
+    tasks.spawn(metrics_endpoint.name(), {
+        let cancel_token = cancel_token.clone();
+        async move {
+            metrics_endpoint.serve(cancel_token).await;
+            Ok(())
+        }
+    });
     for listener in listeners {
-        let cancel = cancel.clone();
+        let cancel_token = cancel_token.clone();
         tasks.spawn(listener.name(), async move {
             listener
-                .serve(cancel)
+                .serve(cancel_token)
                 .await
                 .map_err(|source| ErrorKind::Server(source).into())
         });
     }
 
-    let outcome = tokio::select! {
+    let serve_result = tokio::select! {
         () = shutdown => {
             info!("shutting down");
             Ok(())
@@ -47,8 +58,8 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     };
 
     // Unconditional: a task that died must not leave the others serving.
-    cancel.cancel();
-    let drained = tasks.drain().await;
+    cancel_token.cancel();
+    let drain_result = tasks.drain().await;
 
-    outcome.and(drained)
+    serve_result.and(drain_result)
 }

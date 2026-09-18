@@ -1,11 +1,12 @@
 //! Forwards queries to the configured upstream resolvers, with failover.
 
 mod error;
+mod metrics;
 
 use std::fmt;
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{Stream, StreamExt};
 use hickory_net::NetError;
@@ -36,11 +37,21 @@ pub(crate) enum Transport {
     Tcp,
 }
 
+impl Transport {
+    /// Shared by logs and metric labels, so both spell it the same.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Udp => "udp",
+            Self::Tcp => "tcp",
+        }
+    }
+}
+
 pub(crate) struct Upstream {
     settings: Settings,
     /// Must outlive every query: it owns the tasks driving TCP exchanges, and
     /// dropping it aborts them.
-    runtime: TokioRuntimeProvider,
+    runtime_provider: TokioRuntimeProvider,
 }
 
 // hickory's runtime handle has no `Debug`.
@@ -54,9 +65,10 @@ impl fmt::Debug for Upstream {
 
 impl Upstream {
     pub(crate) fn new(settings: Settings) -> Self {
+        metrics::describe();
         Self {
             settings,
-            runtime: TokioRuntimeProvider::new(),
+            runtime_provider: TokioRuntimeProvider::new(),
         }
     }
 
@@ -74,27 +86,43 @@ impl Upstream {
 
         for (index, &server) in servers.iter().enumerate() {
             let attempt = index + 1;
-            match self.forward_to(server, query, transport).await {
+            let started = Instant::now();
+            let attempt_result = self.forward_to(server, query, transport).await;
+            let elapsed = started.elapsed();
+            metrics::attempt(server, transport, &attempt_result, elapsed);
+
+            match attempt_result {
                 Ok(response) if reports_failure(&response) => {
                     warn!(
                         attempt,
                         of = servers.len(),
                         %server,
-                        code = %response.metadata.response_code,
+                        code = ?response.metadata.response_code,
+                        ?elapsed,
                         "upstream reported a failure"
                     );
                     first_failure.get_or_insert(response);
                 }
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    debug!(
+                        %server,
+                        code = ?response.metadata.response_code,
+                        ?elapsed,
+                        "upstream answered"
+                    );
+                    return Ok(response);
+                }
                 Err(err) => warn!(
                     attempt,
                     of = servers.len(),
+                    ?elapsed,
                     error = %ErrorChain(&err),
                     "upstream attempt failed"
                 ),
             }
         }
 
+        metrics::exhausted(transport);
         first_failure.ok_or_else(|| UpstreamError::AllFailed {
             servers: servers.clone(),
         })
@@ -106,7 +134,7 @@ impl Upstream {
         query: &Message,
         transport: Transport,
     ) -> Result<Message> {
-        debug!(%server, ?transport, "forwarding query");
+        debug!(%server, transport = %transport.as_str(), "forwarding query");
 
         // hickory replaces the query ID; `resolver` restores it.
         let request = DnsRequest::new(query.clone(), request_options());
@@ -120,13 +148,13 @@ impl Upstream {
     async fn send_udp(&self, server: SocketAddr, request: DnsRequest) -> Result<Message> {
         // A socket per query: an unpredictable source port makes answers
         // hard to spoof.
-        let mut stream = UdpClientStream::builder(server, self.runtime.clone())
+        let mut udp_stream = UdpClientStream::builder(server, self.runtime_provider.clone())
             .with_timeout(Some(self.settings.timeout))
             // Moving on to the next server replaces retrying this one.
             .with_max_retries(0)
             .build();
 
-        first_response(server, stream.send_message(request)).await
+        first_response(server, udp_stream.send_message(request)).await
     }
 
     async fn send_tcp(&self, server: SocketAddr, request: DnsRequest) -> Result<Message> {
@@ -134,17 +162,17 @@ impl Upstream {
         let hickory_default_limit: Option<usize> = None;
 
         // The timeout applies to connecting and to the exchange separately.
-        let exchange = TcpClientStream::exchange(
+        let tcp_exchange = TcpClientStream::exchange(
             server,
             bind_any,
             self.settings.timeout,
             hickory_default_limit,
-            self.runtime.clone(),
+            self.runtime_provider.clone(),
         )
         .await
         .map_err(|source| UpstreamError::Connect { server, source })?;
 
-        first_response(server, exchange.send(request)).await
+        first_response(server, tcp_exchange.send(request)).await
     }
 }
 

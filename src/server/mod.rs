@@ -2,6 +2,7 @@
 
 mod error;
 mod handler;
+mod metrics;
 
 use std::io;
 use std::net::SocketAddr;
@@ -50,19 +51,20 @@ pub(crate) fn bind<F: Forward>(
     let mut listeners = Vec::with_capacity(settings.listen.len() * 2);
 
     for addr in settings.listen {
-        let udp = bind_udp(addr).map_err(|source| ServerError::BindUdp { addr, source })?;
-        let tcp = bind_tcp(addr).map_err(|source| ServerError::BindTcp { addr, source })?;
+        let udp_socket = bind_udp(addr).map_err(|source| ServerError::BindUdp { addr, source })?;
+        let tcp_listener =
+            bind_tcp(addr).map_err(|source| ServerError::BindTcp { addr, source })?;
         info!(%addr, "listening on UDP and TCP");
 
         listeners.push(Listener {
             addr,
-            socket: Bound::Udp(udp),
+            socket: Bound::Udp(udp_socket),
             handler: handler.clone(),
         });
         listeners.push(Listener {
             addr,
             socket: Bound::Tcp {
-                listener: tcp,
+                listener: tcp_listener,
                 idle_timeout: settings.tcp_idle_timeout,
             },
             handler: handler.clone(),
@@ -116,22 +118,22 @@ impl<F: Forward> Listener<F> {
         let transport = self.transport();
         let addr = self.addr;
 
-        let mut server = HickoryServer::new(self.handler);
+        let mut hickory_server = HickoryServer::new(self.handler);
         match self.socket {
-            Bound::Udp(socket) => server.register_socket(socket),
+            Bound::Udp(socket) => hickory_server.register_socket(socket),
             Bound::Tcp {
                 listener,
                 idle_timeout,
-            } => server.register_listener(listener, idle_timeout, TCP_RESPONSE_QUEUE),
+            } => hickory_server.register_listener(listener, idle_timeout, TCP_RESPONSE_QUEUE),
         }
 
         let stopped_early = tokio::select! {
             () = shutdown.cancelled() => None,
-            result = server.block_until_done() => Some(result),
+            result = hickory_server.block_until_done() => Some(result),
         };
 
         match stopped_early {
-            None => server
+            None => hickory_server
                 .shutdown_gracefully()
                 .await
                 .map_err(|source| ServerError::Shutdown {
