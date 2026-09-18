@@ -55,19 +55,19 @@ async fn main() -> ExitCode {
         .with_ansi(io::stderr().is_terminal())
         .init();
 
-    info!("regate53 {VERSION}");
+    info!(version = %VERSION, "starting regate53");
 
     let config = match Config::load(&cli.config) {
         Ok(config) => config,
         Err(err) => {
-            error!("{}", ErrorChain(&err));
+            error!(error = %ErrorChain(&err), "failed to load config");
             return ExitCode::FAILURE;
         }
     };
-    info!("loaded config from `{}`", cli.config.display());
+    info!(path = %cli.config.display(), "loaded config");
 
     if let Err(err) = regate53::run(config, shutdown()).await {
-        error!("{}", ErrorChain(&err));
+        error!(error = %ErrorChain(&err), "failed while serving");
         return ExitCode::FAILURE;
     }
 
@@ -81,16 +81,16 @@ async fn shutdown() {
         Err(err) => {
             // Without SIGTERM the service manager cannot stop us cleanly, so
             // this is worth reporting even though SIGINT still works.
-            error!("{}", ErrorChain(&err));
+            error!(error = %ErrorChain(&err), "failed to listen for SIGTERM");
             return;
         }
     };
 
     tokio::select! {
         result = tokio::signal::ctrl_c() => match result {
-            Ok(()) => info!("received SIGINT"),
-            Err(err) => error!("{}", ErrorChain(&err)),
+            Ok(()) => info!(signal = %"SIGINT", "received shutdown signal"),
+            Err(err) => error!(error = %ErrorChain(&err), "failed to listen for SIGINT"),
         },
-        _ = terminate.recv() => info!("received SIGTERM"),
+        _ = terminate.recv() => info!(signal = %"SIGTERM", "received shutdown signal"),
     }
 }

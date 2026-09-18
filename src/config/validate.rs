@@ -16,7 +16,7 @@ use crate::http::Url;
 use crate::{blocklist, cloudflare, pool, resolver, server, upstream};
 
 pub(super) fn validate(file: ConfigFile) -> Result<Config> {
-    trace!("validating config values");
+    trace!("validating config");
     Ok(Config {
         server: server_settings(file.server)?,
         upstream: upstream_settings(file.upstream)?,

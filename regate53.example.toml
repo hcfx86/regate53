@@ -10,7 +10,9 @@ shutdown_grace = "5s"
 [upstream]
 # Resolvers to forward queries to, tried in order.
 servers = ["8.8.8.8:53", "1.1.1.1:53"]
-# How long to wait for each resolver to answer.
+# How long to wait for each resolver to answer. Resolvers are tried in
+# order, so the worst a client waits is this times the number of servers
+# (and twice that over TCP).
 timeout = "2s"
 
 [cloudflare]

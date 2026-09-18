@@ -42,7 +42,7 @@ impl Config {
     /// schema, or holds a value that fails validation.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        debug!("reading config file `{}`", path.display());
+        debug!(path = %path.display(), "reading config file");
         let text = fs::read_to_string(path).map_err(|source| ErrorKind::Read {
             path: path.to_owned(),
             source,

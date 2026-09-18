@@ -46,7 +46,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         err = tasks.wait_for_exit() => Err(err),
     };
 
-    // Either way every task is told to stop, then given the chance to finish.
+    // Unconditional: a task that died must not leave the others serving.
     cancel.cancel();
     let drained = tasks.drain().await;
 

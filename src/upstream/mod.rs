@@ -12,8 +12,9 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
-use hickory_net::proto::op::{DnsRequest, DnsRequestOptions, Message};
+use futures_util::{Stream, StreamExt};
+use hickory_net::NetError;
+use hickory_net::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Message, ResponseCode};
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::tcp::TcpClientStream;
 use hickory_net::udp::UdpClientStream;
@@ -33,7 +34,10 @@ pub(crate) struct Settings {
     pub(crate) timeout: Duration,
 }
 
-/// The transport a query is forwarded over.
+/// The transport a query is forwarded over, which is the one it arrived on.
+///
+/// `resolver` has its own copy of this enum, since it may not depend on this
+/// module; `app::adapters` maps between them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Transport {
     Udp,
@@ -70,25 +74,52 @@ impl Upstream {
     }
 
     /// Forwards `query` to each configured resolver in turn and returns the
-    /// first answer.
+    /// first real answer.
+    ///
+    /// A resolver is skipped both when it fails to answer at all and when it
+    /// answers SERVFAIL or REFUSED, which describe the resolver rather than
+    /// the name. NXDOMAIN and empty answers *are* answers about the name, so
+    /// they are returned as they come.
     ///
     /// # Errors
     ///
-    /// Fails with [`UpstreamError::AllFailed`] once every resolver has
-    /// failed. Individual failures are logged, since one dead resolver is
-    /// not a failure of the query.
+    /// Fails with [`UpstreamError::AllFailed`] when no resolver answered at
+    /// all. If they all answered, but only with failures, the first of those
+    /// answers is returned instead: it says more than a reply we invent
+    /// here, and it may carry an EDNS error code explaining why.
     pub(crate) async fn forward(&self, query: &Message, transport: Transport) -> Result<Message> {
-        for &server in &self.settings.servers {
+        let servers = &self.settings.servers;
+        let mut first_failure = None;
+
+        for (index, &server) in servers.iter().enumerate() {
+            let attempt = index + 1;
             match self.forward_to(server, query, transport).await {
+                Ok(response) if reports_failure(&response) => {
+                    warn!(
+                        attempt,
+                        of = servers.len(),
+                        %server,
+                        code = %response.metadata.response_code,
+                        "upstream reported a failure"
+                    );
+                    first_failure.get_or_insert(response);
+                }
                 Ok(response) => return Ok(response),
-                Err(err) => warn!("{}", ErrorChain(&err)),
+                Err(err) => warn!(
+                    attempt,
+                    of = servers.len(),
+                    error = %ErrorChain(&err),
+                    "upstream attempt failed"
+                ),
             }
         }
-        Err(UpstreamError::AllFailed {
-            servers: self.settings.servers.len(),
+
+        first_failure.ok_or_else(|| UpstreamError::AllFailed {
+            servers: servers.clone(),
         })
     }
 
+    /// Forwards `query` to one resolver.
     async fn forward_to(
         &self,
         server: SocketAddr,
@@ -97,51 +128,122 @@ impl Upstream {
     ) -> Result<Message> {
         debug!(%server, ?transport, "forwarding query");
 
-        // The message is forwarded as it arrived. hickory replaces the query
-        // ID with one of its own for the exchange; `resolver` puts the
-        // client's ID back on the reply.
+        // hickory swaps in a query ID of its own for the exchange, which is
+        // why `resolver` puts the client's ID back on the reply.
         let request = DnsRequest::new(query.clone(), request_options());
 
-        let response = match transport {
-            Transport::Udp => {
-                // A `UdpClientStream` is just configuration: it binds a fresh
-                // socket per request, which is what keeps queries unspoofable.
-                let mut stream = UdpClientStream::builder(server, self.runtime.clone())
-                    .with_timeout(Some(self.settings.timeout))
-                    // Failover across servers replaces retrying one server.
-                    .with_max_retries(0)
-                    .build();
-                pin!(stream.send_message(request)).next().await
-            }
-            Transport::Tcp => {
-                let exchange = TcpClientStream::exchange(
-                    server,
-                    None,
-                    self.settings.timeout,
-                    None,
-                    self.runtime.clone(),
-                )
-                .await
-                .map_err(|source| UpstreamError::Connect { server, source })?;
-                pin!(exchange.send(request)).next().await
-            }
-        };
-
-        match response {
-            Some(Ok(response)) => Ok(response.into_message()),
-            Some(Err(source)) => Err(UpstreamError::Query { server, source }),
-            None => Err(UpstreamError::NoResponse { server }),
+        match transport {
+            Transport::Udp => self.send_udp(server, request).await,
+            Transport::Tcp => self.send_tcp(server, request).await,
         }
     }
+
+    /// Sends `request` from a UDP socket of its own.
+    async fn send_udp(&self, server: SocketAddr, request: DnsRequest) -> Result<Message> {
+        // hickory binds a new socket per request, which keeps the source
+        // port unpredictable and so the answer hard to spoof.
+        let mut stream = UdpClientStream::builder(server, self.runtime.clone())
+            .with_timeout(Some(self.settings.timeout))
+            // Moving on to the next server replaces retrying this one.
+            .with_max_retries(0)
+            .build();
+
+        first_response(server, stream.send_message(request)).await
+    }
+
+    /// Sends `request` over a TCP connection that lasts for the query.
+    async fn send_tcp(&self, server: SocketAddr, request: DnsRequest) -> Result<Message> {
+        // hickory takes these positionally, so they are named here rather
+        // than left as two bare `None`s.
+        let bind_any: Option<SocketAddr> = None;
+        let hickory_default_limit: Option<usize> = None;
+
+        // This spawns the task driving the connection onto `self.runtime`,
+        // which is why `Upstream` holds one. The timeout covers connecting
+        // and the exchange separately, not both together.
+        let exchange = TcpClientStream::exchange(
+            server,
+            bind_any,
+            self.settings.timeout,
+            hickory_default_limit,
+            self.runtime.clone(),
+        )
+        .await
+        .map_err(|source| UpstreamError::Connect { server, source })?;
+
+        first_response(server, exchange.send(request)).await
+    }
+}
+
+/// The first response from `stream`, or why there wasn't one.
+///
+/// A query is answered once, but hickory models an exchange as a stream
+/// because some transports, such as zone transfers, answer with several
+/// messages.
+async fn first_response(
+    server: SocketAddr,
+    stream: impl Stream<Item = std::result::Result<DnsResponse, NetError>>,
+) -> Result<Message> {
+    // The stream may hold references into itself, so it cannot be polled
+    // until it is pinned.
+    match pin!(stream).next().await {
+        Some(Ok(response)) => Ok(response.into_message()),
+        Some(Err(source)) => Err(UpstreamError::Query { server, source }),
+        None => Err(UpstreamError::NoResponse { server }),
+    }
+}
+
+/// Whether `response` reports a failure of the resolver itself, in which
+/// case another resolver may still answer the query.
+///
+/// Every other response code, including NXDOMAIN, is an answer about the
+/// name and means the same from any resolver.
+fn reports_failure(response: &Message) -> bool {
+    matches!(
+        response.metadata.response_code,
+        ResponseCode::ServFail | ResponseCode::Refused
+    )
 }
 
 /// Options for the forwarded exchange.
 ///
-/// They govern how hickory runs the exchange, not the contents of the
-/// forwarded message: case randomization would rewrite the query name, and
-/// retrying is handled by trying the next server instead.
+/// These govern how hickory runs the exchange, never the contents of the
+/// forwarded message. Only `case_randomization` is set, and only to pin the
+/// current default: turning it on would rewrite the query name we were asked
+/// to forward.
 fn request_options() -> DnsRequestOptions {
     let mut options = DnsRequestOptions::default();
     options.case_randomization = false;
     options
+}
+
+#[cfg(test)]
+mod tests {
+    use hickory_net::proto::op::OpCode;
+
+    use super::*;
+
+    fn response(code: ResponseCode) -> Message {
+        let mut message = Message::response(0, OpCode::Query);
+        message.metadata.response_code = code;
+        message
+    }
+
+    #[test]
+    fn resolver_failures_move_on_to_the_next_server() {
+        assert!(reports_failure(&response(ResponseCode::ServFail)));
+        assert!(reports_failure(&response(ResponseCode::Refused)));
+    }
+
+    #[test]
+    fn answers_about_the_name_are_returned_as_they_come() {
+        for code in [
+            ResponseCode::NoError,
+            ResponseCode::NXDomain,
+            ResponseCode::NotImp,
+            ResponseCode::FormErr,
+        ] {
+            assert!(!reports_failure(&response(code)), "{code} should be kept");
+        }
+    }
 }

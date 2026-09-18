@@ -38,10 +38,9 @@ impl<F: Forward + Unpin> RequestHandler for Handler<F> {
         let query = match Message::from_vec(request.as_slice()) {
             Ok(query) => query,
             Err(source) => {
-                // hickory parsed the request itself to get here, so this is
-                // close to impossible; a malformed query is not our problem
-                // to report as an error.
-                debug!("{}", ErrorChain(&source));
+                // hickory already parsed this request, so failing here is
+                // close to impossible and not worth a louder level.
+                debug!(error = %ErrorChain(&source), "query did not parse");
                 return send_error(request, ResponseCode::FormErr, response_handle).await;
             }
         };
@@ -49,7 +48,7 @@ impl<F: Forward + Unpin> RequestHandler for Handler<F> {
         let response = match self.resolver.resolve(&query, transport).await {
             Ok(response) => response,
             Err(err) => {
-                warn!("{}", ErrorChain(&err));
+                warn!(error = %ErrorChain(&err), "failed to resolve query");
                 return send_error(request, ResponseCode::ServFail, response_handle).await;
             }
         };
@@ -69,7 +68,7 @@ impl<F: Forward + Unpin> RequestHandler for Handler<F> {
         match response_handle.send_response(message).await {
             Ok(info) => info,
             Err(source) => {
-                warn!("{}", ErrorChain(&source));
+                warn!(error = %ErrorChain(&source), "failed to send response");
                 failed(request, ResponseCode::ServFail)
             }
         }
@@ -113,7 +112,7 @@ async fn send_error<R: ResponseHandler>(
     match response_handle.send_response(message).await {
         Ok(info) => info,
         Err(source) => {
-            warn!("{}", ErrorChain(&source));
+            warn!(error = %ErrorChain(&source), code = %code, "failed to send error response");
             failed(request, code)
         }
     }
