@@ -1,5 +1,5 @@
-//! Implements the traits the consuming modules define, for the concrete
-//! handles. The modules being adapted never know these traits exist.
+//! Trait impls for the concrete handles, kept here so the adapted modules
+//! never see the traits.
 
 use std::future::Future;
 

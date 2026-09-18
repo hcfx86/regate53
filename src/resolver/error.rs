@@ -4,6 +4,7 @@ use thiserror::Error;
 pub(crate) enum ResolverError {
     #[error("failed to forward query")]
     Forward {
+        // Whichever `Forward::Error` is in use.
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },

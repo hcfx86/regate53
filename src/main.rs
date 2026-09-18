@@ -23,7 +23,6 @@ struct Cli {
     log_level: LogLevel,
 }
 
-/// The `--log-level` values, mapping to [`Level`].
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum LogLevel {
     Trace,
@@ -79,8 +78,7 @@ async fn shutdown() {
     let mut terminate = match signal(SignalKind::terminate()) {
         Ok(terminate) => terminate,
         Err(err) => {
-            // Without SIGTERM the service manager cannot stop us cleanly, so
-            // this is worth reporting even though SIGINT still works.
+            // SIGINT still works, but the service manager can't stop us cleanly.
             error!(error = %ErrorChain(&err), "failed to listen for SIGTERM");
             return;
         }

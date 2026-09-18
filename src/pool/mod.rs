@@ -3,13 +3,9 @@
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-/// Edge pool settings.
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the edge pool, which isn't built yet")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
 pub(crate) struct Settings {
     /// How many working edge IPs to keep.
     pub(crate) size: NonZeroUsize,

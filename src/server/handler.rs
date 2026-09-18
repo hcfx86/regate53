@@ -1,8 +1,9 @@
 use std::iter;
+use std::sync::Arc;
 
-use hickory_server::net::runtime::Time;
-use hickory_server::net::xfer::Protocol;
-use hickory_server::proto::op::{Header, HeaderCounts, Message, Metadata, ResponseCode};
+use hickory_net::runtime::Time;
+use hickory_net::xfer::Protocol;
+use hickory_proto::op::{Header, HeaderCounts, Message, Metadata, ResponseCode};
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponseBuilder;
 use tracing::{debug, warn};
@@ -10,22 +11,33 @@ use tracing::{debug, warn};
 use crate::error::ErrorChain;
 use crate::resolver::{Forward, Resolver, Transport};
 
-/// Answers hickory's requests out of the [`Resolver`].
+/// Answers hickory's requests out of the [`Resolver`], which every listener
+/// shares.
 #[derive(Debug)]
 pub(super) struct Handler<F> {
-    resolver: Resolver<F>,
+    resolver: Arc<Resolver<F>>,
+}
+
+// Not derived, which would demand `F: Clone` when only the `Arc` is cloned.
+impl<F> Clone for Handler<F> {
+    fn clone(&self) -> Self {
+        Self {
+            resolver: Arc::clone(&self.resolver),
+        }
+    }
 }
 
 impl<F: Forward> Handler<F> {
     pub(super) fn new(resolver: Resolver<F>) -> Self {
-        Self { resolver }
+        Self {
+            resolver: Arc::new(resolver),
+        }
     }
 }
 
-// hickory declares `RequestHandler` with `#[async_trait]`, so the impl must
-// use it too.
+// Required because hickory declares `RequestHandler` with it.
 #[async_trait::async_trait]
-impl<F: Forward + Unpin> RequestHandler for Handler<F> {
+impl<F: Forward> RequestHandler for Handler<F> {
     async fn handle_request<R: ResponseHandler, T: Time>(
         &self,
         request: &Request,
@@ -35,11 +47,12 @@ impl<F: Forward + Unpin> RequestHandler for Handler<F> {
             return send_error(request, ResponseCode::NotImp, response_handle).await;
         };
 
+        // Parsed again because forwarding needs a `Message`, and hickory only
+        // exposes its own `MessageRequest`.
         let query = match Message::from_vec(request.as_slice()) {
             Ok(query) => query,
             Err(source) => {
-                // hickory already parsed this request, so failing here is
-                // close to impossible and not worth a louder level.
+                // Near impossible, since hickory already parsed this request.
                 debug!(error = %ErrorChain(&source), "query did not parse");
                 return send_error(request, ResponseCode::FormErr, response_handle).await;
             }
@@ -53,6 +66,8 @@ impl<F: Forward + Unpin> RequestHandler for Handler<F> {
             }
         };
 
+        // The question comes from `request`, but the ID and flags from
+        // `response`, so `resolver` must already have fixed those up.
         let mut builder = MessageResponseBuilder::from_message_request(request);
         if let Some(edns) = response.edns.as_ref() {
             builder.edns(edns);
@@ -69,7 +84,7 @@ impl<F: Forward + Unpin> RequestHandler for Handler<F> {
             Ok(info) => info,
             Err(source) => {
                 warn!(error = %ErrorChain(&source), "failed to send response");
-                failed(request, ResponseCode::ServFail)
+                unsent_reply_info(request, ResponseCode::ServFail)
             }
         }
     }
@@ -91,8 +106,7 @@ fn transport(request: &Request) -> Option<Transport> {
 
 /// Replies with `code` and no records.
 ///
-/// Built by hand rather than with hickory's `error_msg`, which leaves RA
-/// unset: even a failed reply has to say this server recurses.
+/// Not hickory's `error_msg`, which leaves RA unset.
 async fn send_error<R: ResponseHandler>(
     request: &Request,
     code: ResponseCode,
@@ -113,13 +127,13 @@ async fn send_error<R: ResponseHandler>(
         Ok(info) => info,
         Err(source) => {
             warn!(error = %ErrorChain(&source), code = %code, "failed to send error response");
-            failed(request, code)
+            unsent_reply_info(request, code)
         }
     }
 }
 
 /// What to report when the reply could not even be sent.
-fn failed(request: &Request, code: ResponseCode) -> ResponseInfo {
+fn unsent_reply_info(request: &Request, code: ResponseCode) -> ResponseInfo {
     let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.response_code = code;
     ResponseInfo::from(Header {

@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use hickory_server::net::NetError;
+use hickory_net::NetError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -19,10 +19,22 @@ pub(crate) enum ServerError {
         source: std::io::Error,
     },
 
-    #[error("a listener failed")]
-    Listener {
+    /// hickory only ends a listener early with an error, but its API allows
+    /// `Ok`, so the cause is optional. Boxed because `NetError` is large.
+    #[error("{transport} listener `{addr}` stopped unexpectedly")]
+    Stopped {
+        transport: &'static str,
+        addr: SocketAddr,
         #[source]
-        source: NetError,
+        source: Option<Box<NetError>>,
+    },
+
+    #[error("{transport} listener `{addr}` failed while stopping")]
+    Shutdown {
+        transport: &'static str,
+        addr: SocketAddr,
+        #[source]
+        source: Box<NetError>,
     },
 }
 

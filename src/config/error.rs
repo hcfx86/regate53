@@ -6,8 +6,7 @@ use crate::http::HttpError;
 
 /// Error loading or validating the config.
 ///
-/// Its message and `source()` chain describe what went wrong. Its variants
-/// are private so that no internal or third-party types become public API.
+/// Opaque, so that no internal or third-party type becomes public API.
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct ConfigError(#[from] pub(super) ErrorKind);

@@ -5,11 +5,11 @@ use tokio::task::{Id, JoinSet};
 
 use crate::error::{Error, ErrorKind};
 
-/// The supervised tasks, each under a name for reporting.
+/// Named, because a `JoinSet` alone can't say which task failed.
 #[derive(Debug)]
 pub(super) struct Tasks {
     set: JoinSet<Result<(), Error>>,
-    names: HashMap<Id, &'static str>,
+    names: HashMap<Id, String>,
 }
 
 impl Tasks {
@@ -22,7 +22,7 @@ impl Tasks {
 
     pub(super) fn spawn(
         &mut self,
-        name: &'static str,
+        name: String,
         task: impl Future<Output = Result<(), Error>> + Send + 'static,
     ) {
         let handle = self.set.spawn(task);
@@ -30,7 +30,7 @@ impl Tasks {
     }
 
     /// Resolves when the first task ends, which before shutdown is always a
-    /// failure: a dead task would otherwise go unnoticed.
+    /// failure.
     pub(super) async fn wait_for_exit(&mut self) -> Error {
         let Some(joined) = self.set.join_next_with_id().await else {
             // Nothing to supervise, so never resolve.
@@ -78,7 +78,9 @@ impl Tasks {
         outcome
     }
 
-    fn name(&mut self, id: Id) -> &'static str {
-        self.names.remove(&id).unwrap_or("unknown")
+    fn name(&mut self, id: Id) -> String {
+        self.names
+            .remove(&id)
+            .unwrap_or_else(|| "unknown".to_owned())
     }
 }

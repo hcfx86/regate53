@@ -1,4 +1,4 @@
-//! DNS listener that answers UDP and TCP queries through the resolver.
+//! DNS listeners that answer UDP and TCP queries through the resolver.
 
 mod error;
 mod handler;
@@ -10,116 +10,150 @@ use std::time::Duration;
 use hickory_server::Server as HickoryServer;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::info;
 
 use crate::resolver::{Forward, Resolver};
 pub(crate) use error::{Result, ServerError};
 use handler::Handler;
 
-/// How long a TCP connection may stay idle before it is closed. Guards
-/// against connections held open to exhaust the server.
-const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// How many responses may be queued per TCP connection.
+/// The value hickory's own tests use; nothing here has called for more.
 const TCP_RESPONSE_QUEUE: usize = 32;
 
-/// How many pending TCP connections the kernel may hold.
-const TCP_BACKLOG: i32 = 1024;
+/// The kernel caps this at `net.core.somaxconn`, so the system's limit
+/// applies and operators tune it with `sysctl`.
+const TCP_BACKLOG: i32 = i32::MAX;
 
-/// Listener settings.
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) struct Settings {
     /// Addresses to listen on, over both UDP and TCP. Never empty.
     pub(crate) listen: Vec<SocketAddr>,
-    /// How long in-flight queries may take to finish on shutdown. Never zero.
-    pub(crate) shutdown_grace: Duration,
+    /// How long a TCP connection may sit idle before it is closed, so clients
+    /// can't exhaust the server by holding connections open. Never zero.
+    pub(crate) tcp_idle_timeout: Duration,
 }
 
-/// Sockets bound and ready to serve queries.
+/// Binds a UDP socket and a TCP listener for every configured address.
 ///
-/// Binding happens in [`Server::bind`] so that an address already in use is
-/// a startup failure, not a task that dies once the server is running.
-#[derive(Debug)]
-pub(crate) struct Server<F> {
+/// Binding up front makes an address in use a startup failure rather than a
+/// task dying later.
+///
+/// # Errors
+///
+/// Fails if any address cannot be bound.
+pub(crate) fn bind<F: Forward>(
+    settings: Settings,
+    resolver: Resolver<F>,
+) -> Result<Vec<Listener<F>>> {
+    let handler = Handler::new(resolver);
+    let mut listeners = Vec::with_capacity(settings.listen.len() * 2);
+
+    for addr in settings.listen {
+        let udp = bind_udp(addr).map_err(|source| ServerError::BindUdp { addr, source })?;
+        let tcp = bind_tcp(addr).map_err(|source| ServerError::BindTcp { addr, source })?;
+        info!(%addr, "listening on UDP and TCP");
+
+        listeners.push(Listener {
+            addr,
+            socket: Bound::Udp(udp),
+            handler: handler.clone(),
+        });
+        listeners.push(Listener {
+            addr,
+            socket: Bound::Tcp {
+                listener: tcp,
+                idle_timeout: settings.tcp_idle_timeout,
+            },
+            handler: handler.clone(),
+        });
+    }
+    Ok(listeners)
+}
+
+/// One bound socket, served by a hickory server of its own: hickory's
+/// `block_until_done` waits for every socket it serves, so one stopping
+/// among several would go unnoticed.
+pub(crate) struct Listener<F> {
+    addr: SocketAddr,
+    socket: Bound,
     handler: Handler<F>,
-    sockets: Vec<UdpSocket>,
-    listeners: Vec<TcpListener>,
-    shutdown_grace: Duration,
 }
 
-impl<F: Forward + Unpin> Server<F> {
-    /// Binds a UDP socket and a TCP listener for every configured address.
-    ///
-    /// Binding does not block, so this is not async.
-    ///
-    /// # Errors
-    ///
-    /// Fails if any address cannot be bound.
-    pub(crate) fn bind(settings: Settings, resolver: Resolver<F>) -> Result<Self> {
-        let Settings {
-            listen,
-            shutdown_grace,
-        } = settings;
-        let mut sockets = Vec::with_capacity(listen.len());
-        let mut listeners = Vec::with_capacity(listen.len());
+enum Bound {
+    Udp(UdpSocket),
+    Tcp {
+        listener: TcpListener,
+        idle_timeout: Duration,
+    },
+}
 
-        for addr in listen {
-            sockets.push(bind_udp(addr).map_err(|source| ServerError::BindUdp { addr, source })?);
-            listeners.push(bind_tcp(addr).map_err(|source| ServerError::BindTcp { addr, source })?);
-            info!(%addr, "listening on UDP and TCP");
-        }
-
-        Ok(Self {
-            handler: Handler::new(resolver),
-            sockets,
-            listeners,
-            shutdown_grace,
-        })
+impl<F> Listener<F> {
+    /// For supervision and logs, such as `UDP listener 0.0.0.0:53`.
+    pub(crate) fn name(&self) -> String {
+        format!("{} listener {}", self.transport(), self.addr)
     }
 
-    /// Serves queries until `shutdown` is cancelled, then drains in-flight
-    /// queries for up to the configured grace period.
+    fn transport(&self) -> &'static str {
+        match self.socket {
+            Bound::Udp(_) => "UDP",
+            Bound::Tcp { .. } => "TCP",
+        }
+    }
+}
+
+impl<F: Forward> Listener<F> {
+    /// Serves queries until `shutdown` is cancelled.
+    ///
+    /// Stopping aborts in-flight queries instead of draining them: hickory
+    /// doesn't drain, and DNS clients retry.
     ///
     /// # Errors
     ///
-    /// Fails if a listener failed while serving.
+    /// Fails if the listener stops before `shutdown`, leaving its address
+    /// unserved.
     pub(crate) async fn serve(self, shutdown: CancellationToken) -> Result<()> {
+        let transport = self.transport();
+        let addr = self.addr;
+
         let mut server = HickoryServer::new(self.handler);
-        for socket in self.sockets {
-            server.register_socket(socket);
-        }
-        for listener in self.listeners {
-            server.register_listener(listener, TCP_IDLE_TIMEOUT, TCP_RESPONSE_QUEUE);
+        match self.socket {
+            Bound::Udp(socket) => server.register_socket(socket),
+            Bound::Tcp {
+                listener,
+                idle_timeout,
+            } => server.register_listener(listener, idle_timeout, TCP_RESPONSE_QUEUE),
         }
 
-        shutdown.cancelled().await;
-        debug!("draining in-flight queries");
+        let stopped_early = tokio::select! {
+            () = shutdown.cancelled() => None,
+            result = server.block_until_done() => Some(result),
+        };
 
-        match timeout(self.shutdown_grace, server.shutdown_gracefully()).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(source)) => Err(ServerError::Listener { source }),
-            Err(_) => {
-                warn!(
-                    grace = ?self.shutdown_grace,
-                    "in-flight queries did not finish within the shutdown grace period"
-                );
-                Ok(())
-            }
+        match stopped_early {
+            None => server
+                .shutdown_gracefully()
+                .await
+                .map_err(|source| ServerError::Shutdown {
+                    transport,
+                    addr,
+                    source: Box::new(source),
+                }),
+            Some(result) => Err(ServerError::Stopped {
+                transport,
+                addr,
+                source: result.err().map(Box::new),
+            }),
         }
     }
 }
 
-/// Binds a UDP socket for DNS.
 fn bind_udp(addr: SocketAddr) -> io::Result<UdpSocket> {
     let socket = new_socket(addr, Type::DGRAM, Protocol::UDP)?;
     socket.bind(&addr.into())?;
     UdpSocket::from_std(socket.into())
 }
 
-/// Binds a TCP listener for DNS.
 fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
     let socket = new_socket(addr, Type::STREAM, Protocol::TCP)?;
     // Lets the service restart while old connections linger in TIME_WAIT.
@@ -129,17 +163,78 @@ fn bind_tcp(addr: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-/// Creates a socket for `addr`, restricting IPv6 sockets to IPv6.
-///
-/// Without `IPV6_V6ONLY`, a wildcard IPv6 socket also accepts IPv4 on Linux,
-/// so listening on both `0.0.0.0:53` and `[::]:53` — as the example config
-/// does — would fail with "address already in use" on the second bind.
 fn new_socket(addr: SocketAddr, socket_type: Type, protocol: Protocol) -> io::Result<Socket> {
     let socket = Socket::new(Domain::for_address(addr), socket_type, Some(protocol))?;
     if addr.is_ipv6() {
+        // Otherwise `[::]` also claims IPv4 on Linux, and `0.0.0.0` can't bind.
         socket.set_only_v6(true)?;
     }
     // tokio requires a non-blocking socket.
     socket.set_nonblocking(true)?;
     Ok(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::future::{Future, ready};
+    use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+    use std::num::NonZeroUsize;
+
+    use hickory_proto::op::Message;
+
+    use super::*;
+    use crate::resolver::{self, Transport};
+
+    struct Echo;
+
+    impl Forward for Echo {
+        type Error = Infallible;
+
+        fn forward(
+            &self,
+            query: &Message,
+            _transport: Transport,
+        ) -> impl Future<Output = std::result::Result<Message, Self::Error>> + Send {
+            ready(Ok(query.clone()))
+        }
+    }
+
+    fn resolver() -> Resolver<Echo> {
+        let settings = resolver::Settings {
+            rewritten_ttl: Duration::from_secs(60),
+            warm_set_size: NonZeroUsize::new(512).unwrap(),
+        };
+        Resolver::new(settings, Echo)
+    }
+
+    fn settings(addr: SocketAddr) -> Settings {
+        Settings {
+            listen: vec![addr],
+            tcp_idle_timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_udp_address_in_use_fails_to_bind() {
+        let taken = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+
+        let Err(err) = bind(settings(addr), resolver()) else {
+            panic!("binding a taken UDP address should fail");
+        };
+        assert!(matches!(err, ServerError::BindUdp { addr: failed, .. } if failed == addr));
+    }
+
+    #[tokio::test]
+    async fn a_tcp_address_in_use_fails_to_bind() {
+        // Only TCP is taken, so this checks the TCP bind is reached and fails.
+        let taken = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap();
+
+        let Err(err) = bind(settings(addr), resolver()) else {
+            panic!("binding a taken TCP address should fail");
+        };
+        assert!(matches!(err, ServerError::BindTcp { addr: failed, .. } if failed == addr));
+    }
 }

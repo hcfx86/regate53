@@ -1,15 +1,10 @@
-//! End-to-end: the forwarder answers queries over UDP and TCP by passing
-//! them to an upstream resolver, and shuts down when asked.
-//!
-//! Everything here goes through the public API: a `Config` built from TOML
-//! and `run` with a shutdown future the test controls.
+//! End-to-end tests through the public API only: a `Config` from TOML, and
+//! `run` with a shutdown future the test controls.
 
-// `clippy.toml`'s `allow-unwrap-in-tests` and `allow-expect-in-tests` only
-// cover `#[cfg(test)]` code, not integration tests, where a failed unwrap is
-// just a failed test.
+// `clippy.toml`'s test allowances don't reach integration tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
@@ -22,28 +17,27 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
-/// The name the stub upstream answers with many records, to make an answer
-/// too large for a 512-byte UDP message.
+/// Answered with more records than fit in a 512-byte UDP message.
 const LARGE: &str = "large.example.";
 const SMALL: &str = "example.com.";
 
-/// A port nothing is listening on, taken by binding and releasing it.
-///
-/// Racy in principle, but the window is a few microseconds and the
-/// alternative is test-only API on `run`.
+/// Racy in principle, but the alternative is test-only API on `run`.
 fn free_port() -> u16 {
     let socket = StdUdpSocket::bind(("127.0.0.1", 0)).unwrap();
     socket.local_addr().unwrap().port()
 }
 
-/// `listen` is the TOML array for `server.listen`, so tests can bind
-/// whichever addresses they need.
-fn config(listen: &str, servers: &str, upstream_timeout: &str) -> Config {
+fn local(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+}
+
+/// `listen` and `servers` are TOML arrays.
+fn config_toml(listen: &str, servers: &str, upstream_timeout: &str) -> String {
     format!(
         r#"
         [server]
         listen = {listen}
-        shutdown_grace = "2s"
+        tcp_idle_timeout = "5s"
 
         [upstream]
         servers = {servers}
@@ -64,21 +58,68 @@ fn config(listen: &str, servers: &str, upstream_timeout: &str) -> Config {
         probe_timeout = "3s"
 
         [resolver]
-        poisoned_ttl = "60s"
+        rewritten_ttl = "60s"
         warm_set_size = 512
         "#
     )
-    .parse()
-    .unwrap()
 }
 
-/// The TOML array for `upstream.servers`, from a list of local ports.
+/// As a TOML array of local addresses.
 fn servers(ports: &[u16]) -> String {
     let addrs: Vec<String> = ports
         .iter()
-        .map(|port| format!(r#""127.0.0.1:{port}""#))
+        .map(|port| format!(r#""{}""#, local(*port)))
         .collect();
     format!("[{}]", addrs.join(", "))
+}
+
+struct Running {
+    addr: SocketAddr,
+    shutdown: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl Running {
+    async fn stop(self) {
+        self.shutdown.send(()).unwrap();
+        timeout(Duration::from_secs(5), self.task)
+            .await
+            .expect("run did not return after shutdown")
+            .unwrap();
+    }
+}
+
+/// A forwarder listening on a free local port.
+async fn start(servers: &str, upstream_timeout: &str) -> Running {
+    let addr = local(free_port());
+    let config = config_toml(&format!(r#"["{addr}"]"#), servers, upstream_timeout);
+    start_with(&config, addr).await
+}
+
+/// Returns once `ready` accepts TCP connections. Addresses are bound in the
+/// order listed, UDP before TCP, so `ready` must be the last one listed.
+async fn start_with(config: &str, ready: SocketAddr) -> Running {
+    let config: Config = config.parse().unwrap();
+    let (shutdown, rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        regate53::run(config, async {
+            rx.await.ok();
+        })
+        .await
+        .unwrap();
+    });
+
+    for _ in 0..50 {
+        if TcpStream::connect(ready).await.is_ok() {
+            return Running {
+                addr: ready,
+                shutdown,
+                task,
+            };
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    panic!("server did not start listening on {ready}");
 }
 
 fn query(id: u16, name: &str) -> Message {
@@ -91,7 +132,7 @@ fn query(id: u16, name: &str) -> Message {
     message
 }
 
-/// The answer the stub upstream gives: one A record, or many for [`LARGE`].
+/// One A record, or many for [`LARGE`].
 fn stub_answer(request: &Message) -> Message {
     let mut response = request.clone();
     response.metadata.message_type = MessageType::Response;
@@ -112,13 +153,11 @@ fn stub_answer(request: &Message) -> Message {
     response
 }
 
-/// A stub upstream resolver on `port` that answers queries.
 fn spawn_stub_upstream(port: u16) -> JoinHandle<()> {
     spawn_upstream(port, stub_answer)
 }
 
-/// A stub upstream resolver on `port` that reports SERVFAIL for everything,
-/// as a resolver with a broken view of the world does.
+/// Answers SERVFAIL to everything.
 fn spawn_failing_upstream(port: u16) -> JoinHandle<()> {
     spawn_upstream(port, |request| {
         let mut response = request.clone();
@@ -131,8 +170,8 @@ fn spawn_failing_upstream(port: u16) -> JoinHandle<()> {
 /// Serves `answer` over both UDP and TCP on `port`.
 fn spawn_upstream(port: u16, answer: fn(&Message) -> Message) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let socket = UdpSocket::bind(("127.0.0.1", port)).await.unwrap();
-        let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let socket = UdpSocket::bind(local(port)).await.unwrap();
+        let listener = TcpListener::bind(local(port)).await.unwrap();
         let mut buf = vec![0_u8; 4096];
 
         loop {
@@ -156,7 +195,7 @@ fn spawn_upstream(port: u16, answer: fn(&Message) -> Message) -> JoinHandle<()> 
     })
 }
 
-/// Reads one length-prefixed DNS message, or `None` once the peer is done.
+/// `None` once the peer is done.
 async fn read_tcp_message(stream: &mut TcpStream) -> Option<Message> {
     let mut len = [0_u8; 2];
     stream.read_exact(&mut len).await.ok()?;
@@ -172,36 +211,26 @@ async fn write_tcp_message(stream: &mut TcpStream, message: &Message) {
     stream.write_all(&bytes).await.unwrap();
 }
 
-/// Sends `request` over UDP and returns the reply, or `None` if none came
-/// within `wait`.
-async fn ask_udp(server: SocketAddr, request: &Message, wait: Duration) -> Option<Message> {
+/// Panics if no reply comes within `wait`.
+async fn ask_udp(server: SocketAddr, request: &Message, wait: Duration) -> Message {
     // The client socket has to be of the same family as the server address.
-    let local = if server.is_ipv4() {
+    let client = if server.is_ipv4() {
         "127.0.0.1:0"
     } else {
         "[::1]:0"
     };
-    let socket = UdpSocket::bind(local).await.unwrap();
+    let socket = UdpSocket::bind(client).await.unwrap();
     socket
         .send_to(&request.to_vec().unwrap(), server)
         .await
         .unwrap();
 
     let mut buf = vec![0_u8; 4096];
-    let len = timeout(wait, socket.recv(&mut buf)).await.ok()?.unwrap();
-    Some(Message::from_vec(&buf[..len]).unwrap())
-}
-
-/// Sends `request` over UDP until an answer arrives, which covers the
-/// server not having finished binding yet.
-async fn ask_udp_retrying(server: SocketAddr, request: &Message, wait: Duration) -> Message {
-    for _ in 0..20 {
-        if let Some(reply) = ask_udp(server, request, wait).await {
-            return reply;
-        }
-        sleep(Duration::from_millis(20)).await;
-    }
-    panic!("server did not answer on {server}");
+    let len = timeout(wait, socket.recv(&mut buf))
+        .await
+        .unwrap_or_else(|_| panic!("no reply from {server} within {wait:?}"))
+        .unwrap();
+    Message::from_vec(&buf[..len]).unwrap()
 }
 
 async fn ask_tcp(server: SocketAddr, request: &Message) -> Message {
@@ -210,47 +239,14 @@ async fn ask_tcp(server: SocketAddr, request: &Message) -> Message {
     read_tcp_message(&mut stream).await.unwrap()
 }
 
-/// Runs the forwarder, returning a shutdown trigger and its join handle.
-fn spawn_server(
-    listen: &str,
-    servers: &str,
-    upstream_timeout: &str,
-) -> (oneshot::Sender<()>, JoinHandle<()>) {
-    let (tx, rx) = oneshot::channel();
-    let config = config(listen, servers, upstream_timeout);
-    let server = tokio::spawn(async move {
-        regate53::run(config, async {
-            rx.await.ok();
-        })
-        .await
-        .unwrap();
-    });
-    (tx, server)
-}
-
-/// Stops the server and waits for `run` to return.
-async fn stop(shutdown: oneshot::Sender<()>, server: JoinHandle<()>) {
-    shutdown.send(()).unwrap();
-    timeout(Duration::from_secs(5), server)
-        .await
-        .expect("run did not return after shutdown")
-        .unwrap();
-}
-
 #[tokio::test]
 async fn forwards_queries_and_shuts_down_cleanly() {
-    let upstream_port = free_port();
-    let stub = spawn_stub_upstream(upstream_port);
-    let port = free_port();
-    let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (shutdown, server) = spawn_server(
-        &format!(r#"["127.0.0.1:{port}"]"#),
-        &servers(&[upstream_port]),
-        "2s",
-    );
+    let upstream = free_port();
+    let stub = spawn_stub_upstream(upstream);
+    let running = start(&servers(&[upstream]), "2s").await;
 
     let request = query(0x4242, SMALL);
-    let reply = ask_udp_retrying(server_addr, &request, Duration::from_millis(500)).await;
+    let reply = ask_udp(running.addr, &request, Duration::from_secs(1)).await;
 
     assert_eq!(reply.metadata.id, 0x4242);
     assert_eq!(reply.queries, request.queries);
@@ -259,146 +255,106 @@ async fn forwards_queries_and_shuts_down_cleanly() {
     assert!(reply.metadata.recursion_available);
     assert_eq!(reply.answers.len(), 1);
 
-    // `LARGE` does not fit in a 512-byte UDP message, so all 40 records
-    // arriving proves TCP was used end to end.
+    // All 40 records arriving proves TCP was used end to end.
     let request = query(0x4243, LARGE);
-    let reply = ask_tcp(server_addr, &request).await;
+    let reply = ask_tcp(running.addr, &request).await;
 
     assert_eq!(reply.metadata.id, 0x4243);
     assert_eq!(reply.answers.len(), 40);
     assert!(!reply.metadata.truncation);
 
-    stop(shutdown, server).await;
+    running.stop().await;
     stub.abort();
 }
 
 #[tokio::test]
 async fn answers_servfail_when_no_upstream_responds() {
-    // Nothing is listening on the upstream port. The short upstream timeout
-    // keeps the test quick whether the failure is immediate or a timeout.
-    let port = free_port();
-    let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (shutdown, server) = spawn_server(
-        &format!(r#"["127.0.0.1:{port}"]"#),
-        &servers(&[free_port()]),
-        "300ms",
-    );
+    // Nothing listens on the upstream port; the short timeout keeps this fast.
+    let running = start(&servers(&[free_port()]), "300ms").await;
 
-    let reply = ask_udp_retrying(server_addr, &query(1, SMALL), Duration::from_secs(2)).await;
+    let reply = ask_udp(running.addr, &query(1, SMALL), Duration::from_secs(2)).await;
+
     assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
     // Even a failed reply reports that this server recurses.
     assert!(reply.metadata.recursion_available);
     assert_eq!(reply.metadata.id, 1);
 
-    stop(shutdown, server).await;
+    running.stop().await;
 }
 
-/// Both wildcard addresses must bind: on Linux an IPv6 wildcard socket also
-/// accepts IPv4 unless `IPV6_V6ONLY` is set, which made the second bind fail
-/// with "address already in use".
+/// On Linux, `[::]` also claims IPv4 unless `IPV6_V6ONLY` is set, which
+/// would stop `0.0.0.0` binding alongside it.
 #[tokio::test]
 async fn listens_on_both_wildcard_addresses() {
-    let upstream_port = free_port();
-    let stub = spawn_stub_upstream(upstream_port);
+    let upstream = free_port();
+    let stub = spawn_stub_upstream(upstream);
     let port = free_port();
-    let (shutdown, server) = spawn_server(
+    let ipv6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let config = config_toml(
         &format!(r#"["0.0.0.0:{port}", "[::]:{port}"]"#),
-        &servers(&[upstream_port]),
+        &servers(&[upstream]),
         "2s",
     );
+    let running = start_with(&config, ipv6).await;
 
-    for host in ["127.0.0.1", "[::1]"] {
-        let server_addr: SocketAddr = format!("{host}:{port}").parse().unwrap();
-        let request = query(0x5151, SMALL);
-        let reply = ask_udp_retrying(server_addr, &request, Duration::from_millis(500)).await;
-        assert_eq!(reply.answers.len(), 1, "no answer over {host}");
+    for server in [local(port), ipv6] {
+        let reply = ask_udp(server, &query(0x5151, SMALL), Duration::from_secs(1)).await;
+        assert_eq!(reply.answers.len(), 1, "no answer over {server}");
     }
 
-    stop(shutdown, server).await;
+    running.stop().await;
     stub.abort();
 }
 
-/// SERVFAIL and REFUSED describe the resolver, not the name, so the next
-/// server has to be tried.
 #[tokio::test]
 async fn tries_the_next_server_when_one_reports_servfail() {
     let failing_port = free_port();
     let answering_port = free_port();
     let failing = spawn_failing_upstream(failing_port);
     let answering = spawn_stub_upstream(answering_port);
+    let running = start(&servers(&[failing_port, answering_port]), "2s").await;
 
-    let port = free_port();
-    let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (shutdown, server) = spawn_server(
-        &format!(r#"["127.0.0.1:{port}"]"#),
-        &servers(&[failing_port, answering_port]),
-        "2s",
-    );
-
-    let reply = ask_udp_retrying(server_addr, &query(0x6161, SMALL), Duration::from_secs(1)).await;
+    let reply = ask_udp(running.addr, &query(0x6161, SMALL), Duration::from_secs(1)).await;
 
     assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
     assert_eq!(reply.answers.len(), 1);
 
-    stop(shutdown, server).await;
+    running.stop().await;
     failing.abort();
     answering.abort();
 }
 
-/// With every server reporting a failure, the client gets that answer rather
-/// than one invented here.
 #[tokio::test]
 async fn passes_a_failure_through_when_every_server_reports_one() {
     let first = free_port();
     let second = free_port();
     let failing = spawn_failing_upstream(first);
     let also_failing = spawn_failing_upstream(second);
-
-    let port = free_port();
-    let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (shutdown, server) = spawn_server(
-        &format!(r#"["127.0.0.1:{port}"]"#),
-        &servers(&[first, second]),
-        "2s",
-    );
+    let running = start(&servers(&[first, second]), "2s").await;
 
     let request = query(0x6262, SMALL);
-    let reply = ask_udp_retrying(server_addr, &request, Duration::from_secs(1)).await;
+    let reply = ask_udp(running.addr, &request, Duration::from_secs(1)).await;
 
     assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
     assert_eq!(reply.metadata.id, 0x6262);
     assert_eq!(reply.queries, request.queries);
 
-    stop(shutdown, server).await;
+    running.stop().await;
     failing.abort();
     also_failing.abort();
 }
 
-/// `upstream.timeout` bounds each attempt, and attempts are sequential, so
-/// a client waits up to `timeout * servers`. This pins that budget: both
-/// servers are dead, so each one costs its full timeout before the next is
-/// tried. See "Upstream timeouts and the latency budget" in DESIGN.md.
+/// The timeout bounds each attempt, so two dead servers cost two timeouts.
+/// See "Upstream timeouts and the latency budget" in DESIGN.md.
 #[tokio::test]
 async fn tries_every_server_within_the_latency_budget() {
     const TIMEOUT: Duration = Duration::from_millis(200);
 
     // Nothing is listening on either upstream port.
-    let port = free_port();
-    let server_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let (shutdown, server) = spawn_server(
-        &format!(r#"["127.0.0.1:{port}"]"#),
-        &servers(&[free_port(), free_port()]),
-        "200ms",
-    );
-
-    // Warm up, so the measurement below excludes the server's startup.
-    let reply = ask_udp_retrying(server_addr, &query(1, SMALL), Duration::from_secs(3)).await;
-    assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+    let running = start(&servers(&[free_port(), free_port()]), "200ms").await;
 
     let started = Instant::now();
-    let reply = ask_udp(server_addr, &query(2, SMALL), Duration::from_secs(3))
-        .await
-        .expect("no reply within 3s");
+    let reply = ask_udp(running.addr, &query(2, SMALL), Duration::from_secs(3)).await;
     let elapsed = started.elapsed();
 
     assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
@@ -412,5 +368,63 @@ async fn tries_every_server_within_the_latency_budget() {
         "two attempts should not take {elapsed:?}"
     );
 
-    stop(shutdown, server).await;
+    running.stop().await;
+}
+
+/// hickory aborts in-flight queries instead of draining them, so shutdown
+/// is prompt. See "Task lifecycle and shutdown" in DESIGN.md.
+#[tokio::test]
+async fn shutdown_does_not_wait_for_in_flight_queries() {
+    // Nothing answers upstream, so the query stays in flight for the full 5s.
+    let running = start(&servers(&[free_port()]), "5s").await;
+
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client
+        .send_to(&query(1, SMALL).to_vec().unwrap(), running.addr)
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(100)).await;
+
+    let started = Instant::now();
+    running.stop().await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "shutdown waited {elapsed:?} for an in-flight query"
+    );
+}
+
+/// Proves `server.tcp_idle_timeout` reaches hickory: the 5s used elsewhere
+/// would outlast this test's 2s wait.
+#[tokio::test]
+async fn closes_idle_tcp_connections() {
+    const IDLE_TIMEOUT: Duration = Duration::from_millis(200);
+
+    let addr = local(free_port());
+    let config = config_toml(&format!(r#"["{addr}"]"#), &servers(&[free_port()]), "2s").replace(
+        r#"tcp_idle_timeout = "5s""#,
+        r#"tcp_idle_timeout = "200ms""#,
+    );
+    let running = start_with(&config, addr).await;
+
+    let mut idle = TcpStream::connect(addr).await.unwrap();
+    let started = Instant::now();
+    let mut buf = [0_u8; 1];
+    let read = timeout(Duration::from_secs(2), idle.read(&mut buf))
+        .await
+        .expect("the idle connection was not closed");
+
+    assert_eq!(
+        read.unwrap(),
+        0,
+        "expected the server to close the connection"
+    );
+    assert!(
+        started.elapsed() >= IDLE_TIMEOUT * 3 / 4,
+        "closed after {:?}, before the idle timeout",
+        started.elapsed()
+    );
+
+    running.stop().await;
 }

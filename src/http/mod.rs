@@ -7,15 +7,12 @@ use std::str::FromStr;
 
 pub(crate) use error::{HttpError, Result};
 
-/// An absolute URL.
-///
-/// Wraps the HTTP library's URL type so that it never appears outside this
+/// An absolute URL, wrapping reqwest's so that reqwest stays inside this
 /// module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Url(reqwest::Url);
 
 impl Url {
-    /// Returns whether the URL uses the `https` scheme.
     pub(crate) fn is_https(&self) -> bool {
         self.0.scheme() == "https"
     }

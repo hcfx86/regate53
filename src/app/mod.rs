@@ -11,7 +11,7 @@ use tracing::info;
 use crate::config::Config;
 use crate::error::{Error, ErrorKind};
 use crate::resolver::Resolver;
-use crate::server::Server;
+use crate::server;
 use crate::upstream::Upstream;
 use tasks::Tasks;
 
@@ -24,19 +24,19 @@ use tasks::Tasks;
 pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
     let upstream = Upstream::new(config.upstream().clone());
     let resolver = Resolver::new(config.resolver().clone(), upstream);
-    let server = Server::bind(config.server().clone(), resolver).map_err(ErrorKind::Server)?;
+    let listeners = server::bind(config.server().clone(), resolver).map_err(ErrorKind::Server)?;
 
     let cancel = CancellationToken::new();
     let mut tasks = Tasks::new();
-    tasks.spawn("server", {
+    for listener in listeners {
         let cancel = cancel.clone();
-        async move {
-            server
+        tasks.spawn(listener.name(), async move {
+            listener
                 .serve(cancel)
                 .await
                 .map_err(|source| ErrorKind::Server(source).into())
-        }
-    });
+        });
+    }
 
     let outcome = tokio::select! {
         () = shutdown => {

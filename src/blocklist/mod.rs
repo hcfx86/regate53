@@ -4,15 +4,11 @@ use std::time::Duration;
 
 use crate::http::Url;
 
-/// Blocklist feed settings.
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 #[cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "read by the blocklist loader, which isn't built yet"
-    )
+    expect(dead_code, reason = "read once `blocklist` is built")
 )]
 pub(crate) struct Settings {
     /// Feeds listing blocked IPs, one per line. Never empty, all HTTPS.

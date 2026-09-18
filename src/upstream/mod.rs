@@ -1,30 +1,24 @@
 //! Forwards queries to the configured upstream resolvers, with failover.
-//!
-//! Each query gets its own connection: a fresh UDP socket, or a TCP
-//! connection that lives only as long as the query. Reusing connections
-//! across queries is a later optimization.
 
 mod error;
 
 use std::fmt;
 use std::net::SocketAddr;
 use std::pin::pin;
-use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt};
 use hickory_net::NetError;
-use hickory_net::proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Message, ResponseCode};
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::tcp::TcpClientStream;
 use hickory_net::udp::UdpClientStream;
 use hickory_net::xfer::{DnsHandle, DnsRequestSender};
+use hickory_proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Message, ResponseCode};
 use tracing::{debug, warn};
 
 use crate::error::ErrorChain;
 pub(crate) use error::{Result, UpstreamError};
 
-/// Upstream resolver settings.
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) struct Settings {
@@ -34,25 +28,18 @@ pub(crate) struct Settings {
     pub(crate) timeout: Duration,
 }
 
-/// The transport a query is forwarded over, which is the one it arrived on.
-///
-/// `resolver` has its own copy of this enum, since it may not depend on this
-/// module; `app::adapters` maps between them.
+/// `resolver` keeps its own copy of this enum, since it may not depend on
+/// this module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Transport {
     Udp,
     Tcp,
 }
 
-/// Forwards queries to the configured resolvers.
-///
-/// Cheap to clone; every clone shares the same settings and runtime.
-#[derive(Clone)]
 pub(crate) struct Upstream {
-    settings: Arc<Settings>,
-    /// hickory's runtime handle, which owns the background task driving each
-    /// TCP exchange. Dropping it aborts those tasks mid-query, so it is kept
-    /// here and lives as long as this handle does.
+    settings: Settings,
+    /// Must outlive every query: it owns the tasks driving TCP exchanges, and
+    /// dropping it aborts them.
     runtime: TokioRuntimeProvider,
 }
 
@@ -68,25 +55,19 @@ impl fmt::Debug for Upstream {
 impl Upstream {
     pub(crate) fn new(settings: Settings) -> Self {
         Self {
-            settings: Arc::new(settings),
+            settings,
             runtime: TokioRuntimeProvider::new(),
         }
     }
 
-    /// Forwards `query` to each configured resolver in turn and returns the
-    /// first real answer.
-    ///
-    /// A resolver is skipped both when it fails to answer at all and when it
-    /// answers SERVFAIL or REFUSED, which describe the resolver rather than
-    /// the name. NXDOMAIN and empty answers *are* answers about the name, so
-    /// they are returned as they come.
+    /// Tries each resolver in order and returns the first real answer,
+    /// skipping resolvers that don't answer or that `reports_failure` rejects.
     ///
     /// # Errors
     ///
-    /// Fails with [`UpstreamError::AllFailed`] when no resolver answered at
-    /// all. If they all answered, but only with failures, the first of those
-    /// answers is returned instead: it says more than a reply we invent
-    /// here, and it may carry an EDNS error code explaining why.
+    /// [`UpstreamError::AllFailed`] if no resolver answered at all. If they
+    /// all answered with failures, the first of those is returned instead,
+    /// since it may carry an EDNS error code saying why.
     pub(crate) async fn forward(&self, query: &Message, transport: Transport) -> Result<Message> {
         let servers = &self.settings.servers;
         let mut first_failure = None;
@@ -119,7 +100,6 @@ impl Upstream {
         })
     }
 
-    /// Forwards `query` to one resolver.
     async fn forward_to(
         &self,
         server: SocketAddr,
@@ -128,8 +108,7 @@ impl Upstream {
     ) -> Result<Message> {
         debug!(%server, ?transport, "forwarding query");
 
-        // hickory swaps in a query ID of its own for the exchange, which is
-        // why `resolver` puts the client's ID back on the reply.
+        // hickory replaces the query ID; `resolver` restores it.
         let request = DnsRequest::new(query.clone(), request_options());
 
         match transport {
@@ -138,10 +117,9 @@ impl Upstream {
         }
     }
 
-    /// Sends `request` from a UDP socket of its own.
     async fn send_udp(&self, server: SocketAddr, request: DnsRequest) -> Result<Message> {
-        // hickory binds a new socket per request, which keeps the source
-        // port unpredictable and so the answer hard to spoof.
+        // A socket per query: an unpredictable source port makes answers
+        // hard to spoof.
         let mut stream = UdpClientStream::builder(server, self.runtime.clone())
             .with_timeout(Some(self.settings.timeout))
             // Moving on to the next server replaces retrying this one.
@@ -151,16 +129,11 @@ impl Upstream {
         first_response(server, stream.send_message(request)).await
     }
 
-    /// Sends `request` over a TCP connection that lasts for the query.
     async fn send_tcp(&self, server: SocketAddr, request: DnsRequest) -> Result<Message> {
-        // hickory takes these positionally, so they are named here rather
-        // than left as two bare `None`s.
         let bind_any: Option<SocketAddr> = None;
         let hickory_default_limit: Option<usize> = None;
 
-        // This spawns the task driving the connection onto `self.runtime`,
-        // which is why `Upstream` holds one. The timeout covers connecting
-        // and the exchange separately, not both together.
+        // The timeout applies to connecting and to the exchange separately.
         let exchange = TcpClientStream::exchange(
             server,
             bind_any,
@@ -177,15 +150,13 @@ impl Upstream {
 
 /// The first response from `stream`, or why there wasn't one.
 ///
-/// A query is answered once, but hickory models an exchange as a stream
-/// because some transports, such as zone transfers, answer with several
-/// messages.
+/// A query gets one answer; hickory uses a stream because zone transfers get
+/// several.
 async fn first_response(
     server: SocketAddr,
     stream: impl Stream<Item = std::result::Result<DnsResponse, NetError>>,
 ) -> Result<Message> {
-    // The stream may hold references into itself, so it cannot be polled
-    // until it is pinned.
+    // Pinned because the stream may borrow from itself.
     match pin!(stream).next().await {
         Some(Ok(response)) => Ok(response.into_message()),
         Some(Err(source)) => Err(UpstreamError::Query { server, source }),
@@ -193,11 +164,9 @@ async fn first_response(
     }
 }
 
-/// Whether `response` reports a failure of the resolver itself, in which
-/// case another resolver may still answer the query.
-///
-/// Every other response code, including NXDOMAIN, is an answer about the
-/// name and means the same from any resolver.
+/// SERVFAIL and REFUSED describe the resolver, so another may still answer.
+/// Every other code, NXDOMAIN included, describes the name and would be the
+/// same from any resolver.
 fn reports_failure(response: &Message) -> bool {
     matches!(
         response.metadata.response_code,
@@ -205,12 +174,8 @@ fn reports_failure(response: &Message) -> bool {
     )
 }
 
-/// Options for the forwarded exchange.
-///
-/// These govern how hickory runs the exchange, never the contents of the
-/// forwarded message. Only `case_randomization` is set, and only to pin the
-/// current default: turning it on would rewrite the query name we were asked
-/// to forward.
+/// Pins `case_randomization` off even though it's the default: turned on,
+/// it would rewrite the query name we were asked to forward.
 fn request_options() -> DnsRequestOptions {
     let mut options = DnsRequestOptions::default();
     options.case_randomization = false;
@@ -219,7 +184,7 @@ fn request_options() -> DnsRequestOptions {
 
 #[cfg(test)]
 mod tests {
-    use hickory_net::proto::op::OpCode;
+    use hickory_proto::op::OpCode;
 
     use super::*;
 

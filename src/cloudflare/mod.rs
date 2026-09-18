@@ -4,12 +4,11 @@ use std::time::Duration;
 
 use crate::http::Url;
 
-/// Cloudflare range feed settings.
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "read by the range loader, which isn't built yet")
+    expect(dead_code, reason = "read once `cloudflare` is built")
 )]
 pub(crate) struct Settings {
     /// Feeds listing Cloudflare's ranges, one CIDR per line. Never empty,

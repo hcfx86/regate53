@@ -6,8 +6,7 @@ use tokio::task::JoinError;
 
 /// Error returned by [`run`](crate::run).
 ///
-/// Its message and `source()` chain describe what went wrong. Its variants
-/// are private so that no internal or third-party types become public API.
+/// Opaque, so that no internal or third-party type becomes public API.
 #[derive(Debug, Error)]
 #[error(transparent)]
 pub struct Error(#[from] pub(crate) ErrorKind);
@@ -18,21 +17,17 @@ pub(crate) enum ErrorKind {
     Server(#[from] crate::server::ServerError),
 
     #[error("task `{task}` exited while the server was running")]
-    TaskExited { task: &'static str },
+    TaskExited { task: String },
 
     #[error("task `{task}` panicked")]
     TaskPanicked {
-        task: &'static str,
+        task: String,
         #[source]
         source: JoinError,
     },
 }
 
-/// Formats an error followed by each error in its `source()` chain,
-/// separated by `: `.
-///
-/// This is the only way errors are formatted for logs, since error messages
-/// never repeat their cause.
+/// Formats an error and its whole `source()` chain, as `outer: inner`.
 #[derive(Debug, Clone, Copy)]
 pub struct ErrorChain<'a>(pub &'a dyn StdError);
 

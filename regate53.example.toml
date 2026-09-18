@@ -4,8 +4,9 @@
 [server]
 # Addresses to listen on, over both UDP and TCP.
 listen = ["0.0.0.0:30153", "[::]:30153"]
-# How long in-flight queries may take to finish on shutdown.
-shutdown_grace = "5s"
+# How long a TCP connection may sit idle before it is closed. RFC 7766
+# recommends a default on the order of seconds; zero is rejected.
+tcp_idle_timeout = "5s"
 
 [upstream]
 # Resolvers to forward queries to, tried in order.
@@ -35,6 +36,6 @@ probe_timeout = "3s"
 
 [resolver]
 # Upper bound on the TTL of rewritten answers.
-poisoned_ttl = "60s"
+rewritten_ttl = "60s"
 # How many recently queried Cloudflare hostnames are kept warm.
 warm_set_size = 512

@@ -16,19 +16,23 @@ pub use error::ConfigError;
 use error::ErrorKind;
 pub(crate) use error::Result;
 
-/// Validated Regate53 configuration.
-///
-/// Built with [`Config::load`] or [`str::parse`]. Once built, every setting
-/// is known to be valid.
+/// Regate53's configuration, validated when built with [`Config::load`] or
+/// [`str::parse`].
 #[derive(Debug, Clone)]
 pub struct Config {
     server: server::Settings,
     upstream: upstream::Settings,
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once its module is built"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read once `cloudflare` is built")
+    )]
     cloudflare: cloudflare::Settings,
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once its module is built"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read once `blocklist` is built")
+    )]
     blocklist: blocklist::Settings,
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once its module is built"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
     pool: pool::Settings,
     resolver: resolver::Settings,
 }
@@ -66,17 +70,23 @@ impl Config {
         &self.upstream
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once its module is built"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read once `cloudflare` is built")
+    )]
     pub(crate) fn cloudflare(&self) -> &cloudflare::Settings {
         &self.cloudflare
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once its module is built"))]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read once `blocklist` is built")
+    )]
     pub(crate) fn blocklist(&self) -> &blocklist::Settings {
         &self.blocklist
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once its module is built"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
     pub(crate) fn pool(&self) -> &pool::Settings {
         &self.pool
     }
@@ -103,16 +113,15 @@ mod tests {
 
     use super::*;
 
-    /// The example config shipped with the project. Only required to
-    /// parse, since it is meant to be edited.
+    /// Only required to parse, since it is meant to be edited.
     const EXAMPLE: &str = include_str!("../../regate53.example.toml");
 
-    /// A complete config the tests own, so that editing the example cannot
-    /// break the tests that assert on exact values.
+    /// Owned by the tests, so editing the example can't break exact-value
+    /// assertions.
     pub(super) const FIXTURE: &str = r#"
 [server]
 listen = ["0.0.0.0:53", "[::]:53"]
-shutdown_grace = "5s"
+tcp_idle_timeout = "5s"
 
 [upstream]
 servers = ["8.8.8.8:53", "1.1.1.1:53"]
@@ -133,12 +142,12 @@ probe_host = "cloudflare.com"
 probe_timeout = "3s"
 
 [resolver]
-poisoned_ttl = "60s"
+rewritten_ttl = "60s"
 warm_set_size = 512
 "#;
 
-    /// Returns `toml` with `from` replaced by `to`, which must occur exactly
-    /// once.
+    /// `from` must occur exactly once, so a stale edit fails instead of
+    /// silently changing nothing.
     pub(super) fn edited(toml: &str, from: &str, to: &str) -> String {
         assert_eq!(toml.matches(from).count(), 1, "`{from}` must occur once");
         toml.replace(from, to)
@@ -167,7 +176,7 @@ warm_set_size = 512
             config.server(),
             &server::Settings {
                 listen: vec!["0.0.0.0:53".parse().unwrap(), "[::]:53".parse().unwrap()],
-                shutdown_grace: Duration::from_secs(5),
+                tcp_idle_timeout: Duration::from_secs(5),
             }
         );
         assert_eq!(
@@ -210,7 +219,7 @@ warm_set_size = 512
         assert_eq!(
             config.resolver(),
             &resolver::Settings {
-                poisoned_ttl: Duration::from_secs(60),
+                rewritten_ttl: Duration::from_secs(60),
                 warm_set_size: NonZeroUsize::new(512).unwrap(),
             }
         );

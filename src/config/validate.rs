@@ -30,7 +30,8 @@ pub(super) fn validate(file: ConfigFile) -> Result<Config> {
 fn server_settings(section: ServerSection) -> Result<server::Settings> {
     Ok(server::Settings {
         listen: non_empty("server.listen", section.listen)?,
-        shutdown_grace: non_zero_duration("server.shutdown_grace", section.shutdown_grace)?,
+        // Zero would close every connection before its first query arrives.
+        tcp_idle_timeout: non_zero_duration("server.tcp_idle_timeout", section.tcp_idle_timeout)?,
     })
 }
 
@@ -56,24 +57,21 @@ fn blocklist_settings(section: BlocklistSection) -> Result<blocklist::Settings> 
 }
 
 fn pool_settings(section: PoolSection) -> Result<pool::Settings> {
-    if section.probe_host.trim().is_empty() {
-        return Err(invalid("pool.probe_host", "must not be empty"));
-    }
     Ok(pool::Settings {
         size: non_zero_usize("pool.size", section.size)?,
         refresh: non_zero_duration("pool.refresh", section.refresh)?,
-        probe_host: section.probe_host,
+        probe_host: non_blank("pool.probe_host", section.probe_host)?,
         probe_timeout: non_zero_duration("pool.probe_timeout", section.probe_timeout)?,
     })
 }
 
 fn resolver_settings(section: ResolverSection) -> Result<resolver::Settings> {
     // DNS TTLs are whole seconds, so anything shorter would round down to 0.
-    if section.poisoned_ttl < Duration::from_secs(1) {
-        return Err(invalid("resolver.poisoned_ttl", "must be at least 1s"));
+    if section.rewritten_ttl < Duration::from_secs(1) {
+        return Err(invalid("resolver.rewritten_ttl", "must be at least 1s"));
     }
     Ok(resolver::Settings {
-        poisoned_ttl: section.poisoned_ttl,
+        rewritten_ttl: section.rewritten_ttl,
         warm_set_size: non_zero_usize("resolver.warm_set_size", section.warm_set_size)?,
     })
 }
@@ -83,6 +81,13 @@ fn non_empty<T>(field: &str, values: Vec<T>) -> Result<Vec<T>> {
         return Err(invalid(field, "must not be empty"));
     }
     Ok(values)
+}
+
+fn non_blank(field: &str, value: String) -> Result<String> {
+    if value.trim().is_empty() {
+        return Err(invalid(field, "must not be empty"));
+    }
+    Ok(value)
 }
 
 fn non_zero_duration(field: &str, duration: Duration) -> Result<Duration> {
@@ -132,7 +137,6 @@ mod tests {
     use crate::config::tests::{FIXTURE, edited};
     use crate::config::{Config, ConfigError};
 
-    /// Parses `toml` and returns the field and reason it was rejected for.
     fn rejection(toml: &str) -> (String, &'static str) {
         match toml.parse::<Config>() {
             Err(ConfigError(ErrorKind::Invalid { field, reason })) => (field, reason),
@@ -175,9 +179,9 @@ mod tests {
     fn rejects_zero_durations() {
         for (from, to, field) in [
             (
-                r#"shutdown_grace = "5s""#,
-                r#"shutdown_grace = "0s""#,
-                "server.shutdown_grace",
+                r#"tcp_idle_timeout = "5s""#,
+                r#"tcp_idle_timeout = "0s""#,
+                "server.tcp_idle_timeout",
             ),
             (r#"timeout = "2s""#, r#"timeout = "0s""#, "upstream.timeout"),
             (
@@ -235,15 +239,15 @@ mod tests {
     }
 
     #[test]
-    fn rejects_sub_second_poisoned_ttl() {
+    fn rejects_sub_second_rewritten_ttl() {
         let toml = edited(
             FIXTURE,
-            r#"poisoned_ttl = "60s""#,
-            r#"poisoned_ttl = "500ms""#,
+            r#"rewritten_ttl = "60s""#,
+            r#"rewritten_ttl = "500ms""#,
         );
         assert_eq!(
             rejection(&toml),
-            ("resolver.poisoned_ttl".to_owned(), "must be at least 1s")
+            ("resolver.rewritten_ttl".to_owned(), "must be at least 1s")
         );
     }
 

@@ -1,7 +1,5 @@
-//! Per-query pipeline: cache, upstream, policy decision and answer rewrite.
-//!
-//! For now it only forwards: the cache, the policy decision and the rewrite
-//! step slot into [`Resolver::resolve`] without touching any other module.
+//! Answers queries on the listener's behalf: forwards each one upstream and
+//! makes the reply match its request.
 
 mod error;
 
@@ -9,11 +7,10 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use hickory_net::proto::op::Message;
+use hickory_proto::op::Message;
 
 pub(crate) use error::{ResolverError, Result};
 
-/// Resolver settings.
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 #[cfg_attr(
@@ -25,7 +22,7 @@ pub(crate) use error::{ResolverError, Result};
 )]
 pub(crate) struct Settings {
     /// Upper bound on the TTL of rewritten answers. At least one second.
-    pub(crate) poisoned_ttl: Duration,
+    pub(crate) rewritten_ttl: Duration,
     /// How many recently queried Cloudflare hostnames are kept warm.
     pub(crate) warm_set_size: NonZeroUsize,
 }
@@ -39,11 +36,10 @@ pub(crate) enum Transport {
 
 /// Sends a query to an upstream resolver and returns its answer.
 ///
-/// Implemented for the concrete upstream client in `app::adapters`, and by
-/// fakes in tests.
+/// A trait so tests can use fakes; `app::adapters` implements it for
+/// `Upstream`.
 pub(crate) trait Forward: Send + Sync + 'static {
-    /// Why forwarding failed. Reported as the cause of
-    /// [`ResolverError::Forward`].
+    /// Reported as the cause of [`ResolverError::Forward`].
     type Error: std::error::Error + Send + Sync + 'static;
 
     fn forward(
@@ -53,8 +49,11 @@ pub(crate) trait Forward: Send + Sync + 'static {
     ) -> impl Future<Output = std::result::Result<Message, Self::Error>> + Send;
 }
 
-/// Answers a single query.
-#[derive(Debug, Clone)]
+/// The pipeline between the listener and the upstream resolvers.
+///
+/// Not `Clone` on purpose: the warm loop will share the cache through an
+/// `Arc` handle, not a copy.
+#[derive(Debug)]
 pub(crate) struct Resolver<F> {
     #[expect(
         dead_code,
@@ -73,9 +72,8 @@ impl<F: Forward> Resolver<F> {
     ///
     /// # Errors
     ///
-    /// Fails if the query could not be forwarded. Answers that report a DNS
-    /// error, such as NXDOMAIN, are successes here and pass through
-    /// unmodified.
+    /// Fails only if the query could not be forwarded; answers such as
+    /// NXDOMAIN are successes.
     pub(crate) async fn resolve(&self, query: &Message, transport: Transport) -> Result<Message> {
         let mut response = self
             .forward
@@ -85,10 +83,8 @@ impl<F: Forward> Resolver<F> {
                 source: Box::new(source),
             })?;
 
-        // A reply must match its request: same ID and question, RD copied
-        // back, RA set because this resolver recurses on the client's behalf.
-        // The upstream exchange used an ID of its own, so this is not
-        // cosmetic.
+        // Upstream used its own ID, and the cache will replay answers to other
+        // requests, so the reply is matched to its request here, not in `server`.
         response.metadata.id = query.metadata.id;
         response.queries.clone_from(&query.queries);
         response.metadata.recursion_desired = query.metadata.recursion_desired;
@@ -100,17 +96,22 @@ impl<F: Forward> Resolver<F> {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+    use std::error::Error as _;
     use std::future::ready;
+    use std::net::Ipv4Addr;
+    use std::sync::Mutex;
 
-    use hickory_net::proto::op::{Query, ResponseCode};
-    use hickory_net::proto::rr::{Name, RecordType};
+    use hickory_proto::op::{Query, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
     use thiserror::Error;
 
     use super::*;
 
     fn settings() -> Settings {
         Settings {
-            poisoned_ttl: Duration::from_secs(60),
+            rewritten_ttl: Duration::from_secs(60),
             warm_set_size: NonZeroUsize::new(512).unwrap(),
         }
     }
@@ -125,11 +126,15 @@ mod tests {
         message
     }
 
-    /// A `Forward` that answers with `response` whatever it is asked.
+    fn a_record(name: &str, addr: Ipv4Addr) -> Record {
+        Record::from_rdata(Name::from_ascii(name).unwrap(), 60, RData::A(A(addr)))
+    }
+
+    /// Answers every query with the same message.
     struct Canned(Message);
 
     impl Forward for Canned {
-        type Error = Unavailable;
+        type Error = Infallible;
 
         fn forward(
             &self,
@@ -140,12 +145,11 @@ mod tests {
         }
     }
 
-    /// A `Forward` that always fails.
-    struct Failing;
-
     #[derive(Debug, Error)]
     #[error("no upstream answered")]
     struct Unavailable;
+
+    struct Failing;
 
     impl Forward for Failing {
         type Error = Unavailable;
@@ -156,6 +160,23 @@ mod tests {
             _transport: Transport,
         ) -> impl Future<Output = std::result::Result<Message, Self::Error>> + Send {
             ready(Err(Unavailable))
+        }
+    }
+
+    /// Remembers which transport each query used.
+    #[derive(Default)]
+    struct Recording(Mutex<Vec<Transport>>);
+
+    impl Forward for Recording {
+        type Error = Infallible;
+
+        fn forward(
+            &self,
+            query: &Message,
+            transport: Transport,
+        ) -> impl Future<Output = std::result::Result<Message, Self::Error>> + Send {
+            self.0.lock().unwrap().push(transport);
+            ready(Ok(query.clone()))
         }
     }
 
@@ -177,8 +198,33 @@ mod tests {
         assert!(reply.metadata.recursion_available);
     }
 
+    /// The rewrite step must keep this true for every answer it leaves alone.
     #[tokio::test]
-    async fn upstream_errors_pass_through_as_answers() {
+    async fn records_pass_through_untouched() {
+        let mut upstream_answer = query(0, "example.com.");
+        upstream_answer
+            .answers
+            .push(a_record("example.com.", Ipv4Addr::new(192, 0, 2, 1)));
+        upstream_answer
+            .authorities
+            .push(a_record("ns.example.com.", Ipv4Addr::new(192, 0, 2, 2)));
+        upstream_answer
+            .additionals
+            .push(a_record("extra.example.com.", Ipv4Addr::new(192, 0, 2, 3)));
+
+        let resolver = Resolver::new(settings(), Canned(upstream_answer.clone()));
+        let reply = resolver
+            .resolve(&query(9, "example.com."), Transport::Udp)
+            .await
+            .unwrap();
+
+        assert_eq!(reply.answers, upstream_answer.answers);
+        assert_eq!(reply.authorities, upstream_answer.authorities);
+        assert_eq!(reply.additionals, upstream_answer.additionals);
+    }
+
+    #[tokio::test]
+    async fn dns_error_codes_pass_through() {
         let mut upstream_answer = query(0, "example.com.");
         upstream_answer.metadata.response_code = ResponseCode::NXDomain;
 
@@ -191,17 +237,37 @@ mod tests {
         assert_eq!(reply.metadata.response_code, ResponseCode::NXDomain);
     }
 
+    /// Forwarding over UDP instead of the client's TCP would silently
+    /// truncate large answers.
     #[tokio::test]
-    async fn forward_failure_is_an_error() {
+    async fn forwards_over_the_transport_the_query_arrived_on() {
+        let resolver = Resolver::new(settings(), Recording::default());
+
+        for transport in [Transport::Udp, Transport::Tcp] {
+            resolver
+                .resolve(&query(1, "example.com."), transport)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            *resolver.forward.0.lock().unwrap(),
+            [Transport::Udp, Transport::Tcp]
+        );
+    }
+
+    #[tokio::test]
+    async fn forward_failure_keeps_its_cause() {
         let resolver = Resolver::new(settings(), Failing);
         let err = resolver
             .resolve(&query(1, "example.com."), Transport::Udp)
             .await
             .unwrap_err();
 
+        assert!(matches!(err, ResolverError::Forward { .. }));
         assert_eq!(
-            crate::ErrorChain(&err).to_string(),
-            "failed to forward query: no upstream answered"
+            err.source().map(ToString::to_string).as_deref(),
+            Some("no upstream answered")
         );
     }
 }

@@ -1,8 +1,7 @@
-//! Serde schema of the config file, mirroring its layout.
+//! The config file as written, before validation.
 //!
-//! Only syntax and types are checked here: malformed TOML, unknown or missing
-//! keys, and values that don't parse as their type (socket addresses,
-//! durations, integers). Everything else is checked in `validate`.
+//! Serde catches syntax, unknown or missing keys and unparseable values;
+//! everything else is left to `validate`.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -25,7 +24,7 @@ pub(super) struct ConfigFile {
 pub(super) struct ServerSection {
     pub(super) listen: Vec<SocketAddr>,
     #[serde(with = "humantime_serde")]
-    pub(super) shutdown_grace: Duration,
+    pub(super) tcp_idle_timeout: Duration,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,6 +66,6 @@ pub(super) struct PoolSection {
 #[serde(deny_unknown_fields)]
 pub(super) struct ResolverSection {
     #[serde(with = "humantime_serde")]
-    pub(super) poisoned_ttl: Duration,
+    pub(super) rewritten_ttl: Duration,
     pub(super) warm_set_size: usize,
 }
