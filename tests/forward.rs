@@ -102,13 +102,13 @@ impl RunningForwarder {
 async fn start(servers: &str, upstream_timeout: &str) -> RunningForwarder {
     let dns_addr = local(free_port());
     let metrics_addr = local(free_port());
-    let config = config_toml(
+    let config_text = config_toml(
         &format!(r#"["{dns_addr}"]"#),
         servers,
         upstream_timeout,
         metrics_addr,
     );
-    start_with(&config, dns_addr, metrics_addr).await
+    start_with(&config_text, dns_addr, metrics_addr).await
 }
 
 /// Returns once `ready_addr` accepts TCP connections. The metrics address is
@@ -359,13 +359,13 @@ async fn listens_on_both_wildcard_addresses() {
     let port = free_port();
     let ipv6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
     let metrics_addr = local(free_port());
-    let config = config_toml(
+    let config_text = config_toml(
         &format!(r#"["0.0.0.0:{port}", "[::]:{port}"]"#),
         &servers(&[upstream_port]),
         "2s",
         metrics_addr,
     );
-    let forwarder = start_with(&config, ipv6, metrics_addr).await;
+    let forwarder = start_with(&config_text, ipv6, metrics_addr).await;
 
     for server in [local(port), ipv6] {
         let reply = ask_udp(server, &query(0x5151, SMALL), Duration::from_secs(1)).await;
@@ -477,7 +477,7 @@ async fn closes_idle_tcp_connections() {
 
     let dns_addr = local(free_port());
     let metrics_addr = local(free_port());
-    let config = config_toml(
+    let config_text = config_toml(
         &format!(r#"["{dns_addr}"]"#),
         &servers(&[free_port()]),
         "2s",
@@ -487,7 +487,7 @@ async fn closes_idle_tcp_connections() {
         r#"tcp_idle_timeout = "5s""#,
         r#"tcp_idle_timeout = "200ms""#,
     );
-    let forwarder = start_with(&config, dns_addr, metrics_addr).await;
+    let forwarder = start_with(&config_text, dns_addr, metrics_addr).await;
 
     let mut idle_connection = TcpStream::connect(dns_addr).await.unwrap();
     let started = Instant::now();

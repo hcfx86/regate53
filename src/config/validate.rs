@@ -117,7 +117,7 @@ fn https_urls(field: &str, urls: Vec<String>) -> Result<Vec<Url>> {
             let field = format!("{field}[{index}]");
             let url: Url = raw_url.parse().map_err(|source| ErrorKind::InvalidUrl {
                 field: field.clone(),
-                source,
+                source: Box::new(source),
             })?;
             if !url.is_https() {
                 return Err(ErrorKind::Invalid {

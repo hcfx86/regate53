@@ -1,11 +1,100 @@
-//! Shared HTTP client, URL type and TLS reachability probe.
+//! The HTTP client every feed is fetched with, and the URL type config holds.
 
 mod error;
+mod metrics;
 
 use std::fmt;
 use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+use tracing::debug;
 
 pub(crate) use error::{HttpError, Result};
+
+/// Cloudflare answers some default User-Agents with 403 when serving its
+/// ranges.
+const USER_AGENT: &str = concat!("regate53/", env!("GIT_VERSION"));
+
+/// reqwest has none, and a server that stops responding would otherwise
+/// stall the caller's refresh loop for good.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// HTTPS only: a redirect to plain HTTP fails.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read once `cloudflare` is built")
+)]
+pub(crate) struct Client {
+    reqwest_client: reqwest::Client,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read once `cloudflare` is built")
+)]
+impl Client {
+    /// # Errors
+    ///
+    /// Fails if TLS can't be set up, such as when the system has no CA
+    /// certificates.
+    pub(crate) fn new() -> Result<Self> {
+        Self::with_timeout(FETCH_TIMEOUT)
+    }
+
+    fn with_timeout(timeout: Duration) -> Result<Self> {
+        metrics::describe();
+        let reqwest_client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(timeout)
+            .https_only(true)
+            .build()
+            .map_err(|source| HttpError::Build { source })?;
+        Ok(Self { reqwest_client })
+    }
+
+    /// The body of `url` as UTF-8, with invalid bytes replaced rather than
+    /// rejected.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the request fails or times out, or the status isn't a
+    /// success.
+    pub(crate) async fn fetch_text(&self, url: &Url) -> Result<String> {
+        debug!(%url, "fetching");
+        let started = Instant::now();
+        let fetch_result = self.fetch(url).await;
+        let elapsed = started.elapsed();
+        metrics::fetch(url, &fetch_result, elapsed);
+
+        let body = fetch_result?;
+        debug!(%url, bytes = body.len(), ?elapsed, "fetched");
+        Ok(body)
+    }
+
+    async fn fetch(&self, url: &Url) -> Result<String> {
+        // reqwest's message repeats the URL, which ours already names.
+        let fetch_error = |source: reqwest::Error| HttpError::Fetch {
+            url: url.clone(),
+            source: source.without_url(),
+        };
+        let response = self
+            .reqwest_client
+            .get(url.0.clone())
+            .send()
+            .await
+            .map_err(fetch_error)?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(HttpError::Status {
+                url: url.clone(),
+                status: status.as_u16(),
+            });
+        }
+        response.text().await.map_err(fetch_error)
+    }
+}
 
 /// An absolute URL, wrapping reqwest's so that reqwest stays inside this
 /// module.
@@ -40,6 +129,7 @@ impl fmt::Display for Url {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorChain;
 
     #[test]
     fn parses_absolute_url() {
@@ -52,6 +142,28 @@ mod tests {
     fn detects_non_https_scheme() {
         let url: Url = "http://www.cloudflare.com/ips-v4".parse().unwrap();
         assert!(!url.is_https());
+    }
+
+    #[tokio::test]
+    async fn refuses_plain_http() {
+        let url: Url = "http://127.0.0.1:1/".parse().unwrap();
+
+        let err = Client::new().unwrap().fetch_text(&url).await.unwrap_err();
+
+        // A builder error: refused before any connection was attempted.
+        assert!(
+            matches!(err, HttpError::Fetch { url: ref failed, ref source } if *failed == url && source.is_builder())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_names_its_url_once() {
+        let url: Url = "http://127.0.0.1:1/".parse().unwrap();
+
+        let err = Client::new().unwrap().fetch_text(&url).await.unwrap_err();
+
+        let chain = ErrorChain(&err).to_string();
+        assert_eq!(chain.matches("127.0.0.1:1").count(), 1, "{chain}");
     }
 
     #[test]

@@ -1,0 +1,84 @@
+use std::time::Duration;
+
+use metrics::{Unit, counter, describe_counter, describe_histogram, histogram};
+
+use super::{HttpError, Result, Url};
+
+const HTTP_FETCHES: &str = "regate53_http_fetches_total";
+const HTTP_FETCH_DURATION: &str = "regate53_http_fetch_duration_seconds";
+
+pub(super) fn describe() {
+    describe_counter!(
+        HTTP_FETCHES,
+        Unit::Count,
+        "Fetches of each URL, by outcome."
+    );
+    describe_histogram!(
+        HTTP_FETCH_DURATION,
+        Unit::Seconds,
+        "Time each fetch took, failures included."
+    );
+}
+
+pub(super) fn fetch(url: &Url, result: &Result<String>, elapsed: Duration) {
+    let url = url.to_string();
+    counter!(HTTP_FETCHES, "url" => url.clone(), "outcome" => outcome(result)).increment(1);
+    histogram!(HTTP_FETCH_DURATION, "url" => url).record(elapsed);
+}
+
+fn outcome(result: &Result<String>) -> &'static str {
+    match result {
+        Ok(_) => "ok",
+        Err(HttpError::Status { .. }) => "status",
+        Err(HttpError::Fetch { source, .. }) if source.is_timeout() => "timeout",
+        Err(_) => "error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::super::Client;
+    use super::*;
+
+    const SHORT_TIMEOUT: Duration = Duration::from_millis(200);
+
+    async fn fetch_with_short_timeout(url: &str) -> Result<String> {
+        let client = Client::with_timeout(SHORT_TIMEOUT).unwrap();
+        client.fetch(&url.parse().unwrap()).await
+    }
+
+    #[test]
+    fn a_bad_status_is_its_own_outcome() {
+        let url: Url = "https://example.com/".parse().unwrap();
+        assert_eq!(
+            outcome(&Err(HttpError::Status { url, status: 404 })),
+            "status"
+        );
+        assert_eq!(outcome(&Ok(String::new())), "ok");
+    }
+
+    /// The listener accepts connections but never answers the TLS handshake.
+    #[tokio::test]
+    async fn a_silent_server_times_out() {
+        let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = silent_listener.local_addr().unwrap();
+
+        let fetch_result = fetch_with_short_timeout(&format!("https://{addr}/")).await;
+
+        assert_eq!(outcome(&fetch_result), "timeout");
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_an_error() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+
+        let fetch_result = fetch_with_short_timeout(&format!("https://{addr}/")).await;
+
+        assert_eq!(outcome(&fetch_result), "error");
+    }
+}

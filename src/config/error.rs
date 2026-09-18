@@ -36,11 +36,12 @@ pub(super) enum ErrorKind {
     #[error("invalid value for `{field}`: {reason}")]
     Invalid { field: String, reason: &'static str },
 
+    /// Boxed because `HttpError` is large.
     #[error("invalid value for `{field}`")]
     InvalidUrl {
         field: String,
         #[source]
-        source: HttpError,
+        source: Box<HttpError>,
     },
 }
 
