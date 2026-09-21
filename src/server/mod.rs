@@ -58,12 +58,12 @@ pub(crate) fn bind<F: Forward>(
 
         listeners.push(Listener {
             addr,
-            socket: Bound::Udp(udp_socket),
+            socket: BoundSocket::Udp(udp_socket),
             handler: handler.clone(),
         });
         listeners.push(Listener {
             addr,
-            socket: Bound::Tcp {
+            socket: BoundSocket::Tcp {
                 listener: tcp_listener,
                 idle_timeout: settings.tcp_idle_timeout,
             },
@@ -78,11 +78,11 @@ pub(crate) fn bind<F: Forward>(
 /// among several would go unnoticed.
 pub(crate) struct Listener<F> {
     addr: SocketAddr,
-    socket: Bound,
+    socket: BoundSocket,
     handler: Handler<F>,
 }
 
-enum Bound {
+enum BoundSocket {
     Udp(UdpSocket),
     Tcp {
         listener: TcpListener,
@@ -98,8 +98,8 @@ impl<F> Listener<F> {
 
     fn transport(&self) -> &'static str {
         match self.socket {
-            Bound::Udp(_) => "UDP",
-            Bound::Tcp { .. } => "TCP",
+            BoundSocket::Udp(_) => "UDP",
+            BoundSocket::Tcp { .. } => "TCP",
         }
     }
 }
@@ -120,8 +120,8 @@ impl<F: Forward> Listener<F> {
 
         let mut hickory_server = HickoryServer::new(self.handler);
         match self.socket {
-            Bound::Udp(socket) => hickory_server.register_socket(socket),
-            Bound::Tcp {
+            BoundSocket::Udp(socket) => hickory_server.register_socket(socket),
+            BoundSocket::Tcp {
                 listener,
                 idle_timeout,
             } => hickory_server.register_listener(listener, idle_timeout, TCP_RESPONSE_QUEUE),

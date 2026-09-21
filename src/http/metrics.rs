@@ -20,14 +20,14 @@ pub(super) fn describe() {
     );
 }
 
-pub(super) fn fetch(url: &Url, result: &Result<String>, elapsed: Duration) {
+pub(super) fn fetch(url: &Url, fetch_result: &Result<String>, elapsed: Duration) {
     let url = url.to_string();
-    counter!(HTTP_FETCHES, "url" => url.clone(), "outcome" => outcome(result)).increment(1);
+    counter!(HTTP_FETCHES, "url" => url.clone(), "outcome" => outcome(fetch_result)).increment(1);
     histogram!(HTTP_FETCH_DURATION, "url" => url).record(elapsed);
 }
 
-fn outcome(result: &Result<String>) -> &'static str {
-    match result {
+fn outcome(fetch_result: &Result<String>) -> &'static str {
+    match fetch_result {
         Ok(_) => "ok",
         Err(HttpError::Status { .. }) => "status",
         Err(HttpError::Fetch { source, .. }) if source.is_timeout() => "timeout",
@@ -50,13 +50,17 @@ mod tests {
     }
 
     #[test]
+    fn a_fetched_body_is_ok() {
+        assert_eq!(outcome(&Ok(String::new())), "ok");
+    }
+
+    #[test]
     fn a_bad_status_is_its_own_outcome() {
         let url: Url = "https://example.com/".parse().unwrap();
-        assert_eq!(
-            outcome(&Err(HttpError::Status { url, status: 404 })),
-            "status"
-        );
-        assert_eq!(outcome(&Ok(String::new())), "ok");
+
+        let fetch_result = Err(HttpError::Status { url, status: 404 });
+
+        assert_eq!(outcome(&fetch_result), "status");
     }
 
     /// The listener accepts connections but never answers the TLS handshake.

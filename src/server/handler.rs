@@ -36,35 +36,7 @@ impl<F: Forward> Handler<F> {
             resolver: Arc::new(resolver),
         }
     }
-}
 
-// Required because hickory declares `RequestHandler` with it.
-#[async_trait::async_trait]
-impl<F: Forward> RequestHandler for Handler<F> {
-    async fn handle_request<R: ResponseHandler, T: Time>(
-        &self,
-        request: &Request,
-        response_handle: R,
-    ) -> ResponseInfo {
-        async {
-            let started = Instant::now();
-            let response_info = self.answer(request, response_handle).await;
-            let elapsed = started.elapsed();
-            metrics::reply(request.protocol(), response_info.response_code, elapsed);
-            debug!(
-                code = ?response_info.response_code,
-                answers = response_info.counts().answers,
-                ?elapsed,
-                "answered query"
-            );
-            response_info
-        }
-        .instrument(query_span(request))
-        .await
-    }
-}
-
-impl<F: Forward> Handler<F> {
     async fn answer<R: ResponseHandler>(
         &self,
         request: &Request,
@@ -119,6 +91,32 @@ impl<F: Forward> Handler<F> {
                 unsent_reply_info(request, ResponseCode::ServFail)
             }
         }
+    }
+}
+
+// Required because hickory declares `RequestHandler` with it.
+#[async_trait::async_trait]
+impl<F: Forward> RequestHandler for Handler<F> {
+    async fn handle_request<R: ResponseHandler, T: Time>(
+        &self,
+        request: &Request,
+        response_handle: R,
+    ) -> ResponseInfo {
+        async {
+            let started = Instant::now();
+            let response_info = self.answer(request, response_handle).await;
+            let elapsed = started.elapsed();
+            metrics::reply(request.protocol(), response_info.response_code, elapsed);
+            debug!(
+                code = ?response_info.response_code,
+                answers = response_info.counts().answers,
+                ?elapsed,
+                "answered query"
+            );
+            response_info
+        }
+        .instrument(query_span(request))
+        .await
     }
 }
 

@@ -32,12 +32,12 @@ pub(super) fn describe() {
 pub(super) fn attempt(
     server: SocketAddr,
     transport: Transport,
-    result: &Result<Message>,
+    attempt_result: &Result<Message>,
     elapsed: Duration,
 ) {
     let server = server.to_string();
     let transport = transport.as_str();
-    counter!(UPSTREAM_REQUESTS, "server" => server.clone(), "transport" => transport, "outcome" => outcome(result))
+    counter!(UPSTREAM_REQUESTS, "server" => server.clone(), "transport" => transport, "outcome" => outcome(attempt_result))
         .increment(1);
     histogram!(UPSTREAM_DURATION, "server" => server, "transport" => transport).record(elapsed);
 }
@@ -46,8 +46,8 @@ pub(super) fn exhausted(transport: Transport) {
     counter!(UPSTREAM_EXHAUSTED, "transport" => transport.as_str()).increment(1);
 }
 
-fn outcome(result: &Result<Message>) -> &'static str {
-    match result {
+fn outcome(attempt_result: &Result<Message>) -> &'static str {
+    match attempt_result {
         Ok(response) if reports_failure(response) => "failure_code",
         Ok(_) => "answered",
         Err(err) if is_timeout(err) => "timeout",

@@ -60,9 +60,7 @@ impl Config {
             .into()
         })
     }
-}
 
-impl Config {
     pub(crate) fn server(&self) -> &server::Settings {
         &self.server
     }

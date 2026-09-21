@@ -65,14 +65,15 @@ impl Endpoint {
     pub(crate) async fn serve(self, shutdown: CancellationToken) {
         tokio::select! {
             () = shutdown.cancelled() => {}
-            () = keep_current(&self.recorder_handle) => {}
+            () = run_upkeep(&self.recorder_handle) => {}
             () = serve_scrapes(&self.scrape_listener, &self.recorder_handle) => {}
         }
     }
 }
 
-/// The recorder needs this periodically to keep histograms current and bounded.
-async fn keep_current(recorder_handle: &PrometheusHandle) {
+/// The recorder needs this periodically to keep histograms current and
+/// bounded.
+async fn run_upkeep(recorder_handle: &PrometheusHandle) {
     let mut upkeep_ticks = interval(UPKEEP_INTERVAL);
     loop {
         upkeep_ticks.tick().await;
