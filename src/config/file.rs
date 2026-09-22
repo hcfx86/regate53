@@ -18,6 +18,7 @@ pub(super) struct ConfigFile {
     pub(super) pool: PoolSection,
     pub(super) resolver: ResolverSection,
     pub(super) metrics: MetricsSection,
+    pub(super) opentelemetry: Option<OpenTelemetrySection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,10 +72,20 @@ pub(super) struct ResolverSection {
     pub(super) warm_set_size: usize,
 }
 
-/// Builds `telemetry`'s settings: a crate module named `metrics` would clash
-/// with the `metrics` crate, so only the section keeps the operator's name.
+/// Builds `metrics_endpoint`'s settings: a crate module named `metrics`
+/// would clash with the `metrics` crate, so only the section keeps the
+/// operator's name.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MetricsSection {
     pub(super) listen: SocketAddr,
+}
+
+/// Builds `telemetry`'s settings. The only optional section: omitting it
+/// disables trace export.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OpenTelemetrySection {
+    pub(super) endpoint: String,
+    pub(super) sample_ratio: f64,
 }

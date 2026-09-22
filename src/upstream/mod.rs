@@ -15,7 +15,7 @@ use hickory_net::tcp::TcpClientStream;
 use hickory_net::udp::UdpClientStream;
 use hickory_net::xfer::{DnsHandle, DnsRequestSender};
 use hickory_proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Message, ResponseCode};
-use tracing::{debug, warn};
+use tracing::{Instrument, Span, debug, debug_span, warn};
 
 use crate::error::ErrorChain;
 pub(crate) use error::{Result, UpstreamError};
@@ -48,9 +48,10 @@ impl Transport {
 }
 
 pub(crate) struct Upstream {
-    settings: Settings,
-    /// One per `settings.servers`, in the same order.
-    server_labels: Vec<metrics::ServerLabel>,
+    /// Each resolver beside its `server` metric label, paired up front so no
+    /// later zip can put an attempt under the wrong label.
+    labelled_servers: Vec<(SocketAddr, metrics::ServerLabel)>,
+    timeout: Duration,
     /// Must outlive every query: it owns the tasks driving TCP exchanges, and
     /// dropping it aborts them.
     runtime_provider: TokioRuntimeProvider,
@@ -60,7 +61,8 @@ pub(crate) struct Upstream {
 impl fmt::Debug for Upstream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Upstream")
-            .field("settings", &self.settings)
+            .field("labelled_servers", &self.labelled_servers)
+            .field("timeout", &self.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -69,8 +71,8 @@ impl Upstream {
     pub(crate) fn new(settings: Settings) -> Self {
         metrics::describe();
         Self {
-            server_labels: metrics::server_labels(&settings.servers),
-            settings,
+            labelled_servers: metrics::labelled_servers(settings.servers),
+            timeout: settings.timeout,
             runtime_provider: TokioRuntimeProvider::new(),
         }
     }
@@ -84,54 +86,56 @@ impl Upstream {
     /// all answered with failures, the first of those is returned instead,
     /// since it may carry an EDNS error code saying why.
     pub(crate) async fn forward(&self, query: &Message, transport: Transport) -> Result<Message> {
-        let servers = &self.settings.servers;
+        self.try_servers(query, transport)
+            .instrument(debug_span!("forward"))
+            .await
+    }
+
+    async fn try_servers(&self, query: &Message, transport: Transport) -> Result<Message> {
         let mut first_failure = None;
 
-        for (index, (&server, server_label)) in servers.iter().zip(&self.server_labels).enumerate()
-        {
-            let attempt = index + 1;
-            let started = Instant::now();
-            let attempt_result = self.forward_to(server, query, transport).await;
-            let elapsed = started.elapsed();
-            metrics::attempt(server_label, transport, &attempt_result, elapsed);
+        for (index, (server, server_label)) in self.labelled_servers.iter().enumerate() {
+            let answered = async {
+                let started = Instant::now();
+                let attempt_result = self.forward_to(*server, query, transport).await;
+                let elapsed = started.elapsed();
+                metrics::attempt(server_label, transport, &attempt_result, elapsed);
 
-            match attempt_result {
-                Ok(response) if reports_failure(&response) => {
-                    warn!(
-                        attempt,
-                        of = servers.len(),
-                        %server,
-                        code = ?response.metadata.response_code,
-                        ?elapsed,
-                        "upstream reported a failure"
-                    );
-                    first_failure.get_or_insert(response);
+                match attempt_result {
+                    Ok(response) if reports_failure(&response) => {
+                        warn!(
+                            code = ?response.metadata.response_code,
+                            ?elapsed,
+                            "upstream reported a failure"
+                        );
+                        first_failure.get_or_insert(response);
+                        None
+                    }
+                    Ok(response) => {
+                        debug!(code = ?response.metadata.response_code, ?elapsed, "upstream answered");
+                        Some(response)
+                    }
+                    Err(err) => {
+                        warn!(?elapsed, error = %ErrorChain(&err), "upstream attempt failed");
+                        None
+                    }
                 }
-                Ok(response) => {
-                    debug!(
-                        attempt,
-                        of = servers.len(),
-                        %server,
-                        code = ?response.metadata.response_code,
-                        ?elapsed,
-                        "upstream answered"
-                    );
-                    return Ok(response);
-                }
-                Err(err) => warn!(
-                    attempt,
-                    of = servers.len(),
-                    %server,
-                    ?elapsed,
-                    error = %ErrorChain(&err),
-                    "upstream attempt failed"
-                ),
+            }
+            .instrument(attempt_span(index + 1, self.labelled_servers.len(), *server))
+            .await;
+
+            if let Some(response) = answered {
+                return Ok(response);
             }
         }
 
         metrics::exhausted(transport);
         first_failure.ok_or_else(|| UpstreamError::AllFailed {
-            servers: servers.clone(),
+            servers: self
+                .labelled_servers
+                .iter()
+                .map(|(server, _)| *server)
+                .collect(),
         })
     }
 
@@ -141,7 +145,8 @@ impl Upstream {
         query: &Message,
         transport: Transport,
     ) -> Result<Message> {
-        debug!(%server, transport = %transport.as_str(), "forwarding query");
+        // server and transport are already on the attempt and query spans.
+        debug!("forwarding query");
 
         // hickory replaces the query ID; `resolver` restores it.
         let request = DnsRequest::new(query.clone(), request_options());
@@ -156,7 +161,7 @@ impl Upstream {
         // A socket per query: an unpredictable source port makes answers
         // hard to spoof.
         let mut udp_stream = UdpClientStream::builder(server, self.runtime_provider.clone())
-            .with_timeout(Some(self.settings.timeout))
+            .with_timeout(Some(self.timeout))
             // Moving on to the next server replaces retrying this one.
             .with_max_retries(0)
             .build();
@@ -172,7 +177,7 @@ impl Upstream {
         let tcp_exchange = TcpClientStream::exchange(
             server,
             bind_any,
-            self.settings.timeout,
+            self.timeout,
             hickory_default_limit,
             self.runtime_provider.clone(),
         )
@@ -197,6 +202,13 @@ async fn first_response(
         Some(Err(source)) => Err(UpstreamError::Query { server, source }),
         None => Err(UpstreamError::NoResponse { server }),
     }
+}
+
+/// Every event for one resolver attempt carries this span. `debug`, like the
+/// events already inside it: the per-attempt breakdown is opt-in detail,
+/// unlike the query span it nests under.
+fn attempt_span(attempt: usize, of: usize, server: SocketAddr) -> Span {
+    debug_span!("attempt", attempt, of, %server)
 }
 
 /// SERVFAIL and REFUSED describe the resolver, so another may still answer.

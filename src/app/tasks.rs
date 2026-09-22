@@ -39,8 +39,9 @@ impl Tasks {
             return pending().await;
         };
         match joined {
+            // The task's own error already names it.
             Ok((id, Err(err))) => {
-                self.task_names.remove(&id);
+                self.take_name(id);
                 err
             }
             Ok((id, Ok(()))) => ErrorKind::TaskExited {

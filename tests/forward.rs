@@ -4,7 +4,9 @@
 // `clippy.toml`'s test allowances don't reach integration tests.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{
+    Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket,
+};
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
@@ -21,10 +23,14 @@ use tokio::time::{sleep, timeout};
 const LARGE: &str = "large.example.";
 const SMALL: &str = "example.com.";
 
-/// Racy in principle, but the alternative is test-only API on `run`.
+/// Free on both UDP and TCP, since a port is used for a DNS socket pair or a
+/// metrics listener. Racy in principle, but the alternative is test-only API
+/// on `run`.
 fn free_port() -> u16 {
-    let socket = StdUdpSocket::bind(("127.0.0.1", 0)).unwrap();
-    socket.local_addr().unwrap().port()
+    let udp_socket = StdUdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let port = udp_socket.local_addr().unwrap().port();
+    StdTcpListener::bind(("127.0.0.1", port)).expect("the UDP port is taken on TCP");
+    port
 }
 
 fn local(port: u16) -> SocketAddr {

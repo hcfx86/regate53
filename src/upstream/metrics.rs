@@ -33,12 +33,12 @@ pub(super) fn describe() {
     );
 }
 
-/// Built once, since every attempt on the query path would otherwise format
-/// the same fixed set of addresses again.
-pub(super) fn server_labels(servers: &[SocketAddr]) -> Vec<ServerLabel> {
+/// Labelled once, since every attempt on the query path would otherwise
+/// format the same fixed set of addresses again.
+pub(super) fn labelled_servers(servers: Vec<SocketAddr>) -> Vec<(SocketAddr, ServerLabel)> {
     servers
-        .iter()
-        .map(|server| ServerLabel::from(server.to_string()))
+        .into_iter()
+        .map(|server| (server, ServerLabel::from(server.to_string())))
         .collect()
 }
 

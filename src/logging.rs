@@ -4,6 +4,7 @@
 use std::io::{self, IsTerminal};
 
 use clap::ValueEnum;
+use opentelemetry::global;
 use tracing::Level;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::fmt;
@@ -45,16 +46,24 @@ impl From<LogLevel> for Level {
 
 /// Installs the global subscriber. ANSI colors only reach a terminal, so
 /// journald gets no escape codes.
-pub(crate) fn init(level: LogLevel) {
+///
+/// The `OTel` bridge is added only when `exporting_traces`, since it builds
+/// every span's attributes whether or not a real tracer is behind it, which
+/// would cost each query for nothing. It reads back the tracer
+/// `install_tracing` installed before this ran.
+pub(crate) fn init(level: LogLevel, exporting_traces: bool) {
     let target_filter = Targets::new()
         .with_default(level.for_dependencies())
         .with_target(CRATE_TARGET, Level::from(level));
+    let otel_layer = exporting_traces
+        .then(|| tracing_opentelemetry::layer().with_tracer(global::tracer(CRATE_TARGET)));
     tracing_subscriber::registry()
         .with(
             fmt::layer()
                 .with_writer(io::stderr)
                 .with_ansi(io::stderr().is_terminal()),
         )
+        .with(otel_layer)
         .with(target_filter)
         .init();
 }

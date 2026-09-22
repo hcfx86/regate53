@@ -1,149 +1,119 @@
-//! The process's metrics recorder, and the `/metrics` endpoint serving it to
-//! Prometheus.
+//! Exports DNS query traces to an OpenTelemetry collector over OTLP/HTTP.
 
 mod error;
-mod recorder;
-mod scrape;
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::time::Duration;
-
-use metrics_exporter_prometheus::PrometheusHandle;
-use tokio::net::TcpListener;
-use tokio::time::{interval, sleep};
-use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use opentelemetry::global;
+use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig};
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use tracing::warn;
 
 use crate::error::ErrorChain;
+use crate::http::Url;
 pub(crate) use error::{Result, TelemetryError};
 
-/// The interval the exporter's own listener uses.
-const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
+/// Without this, the SDK's default resource detector reports
+/// `unknown_service:regate53` as `service.name`.
+const SERVICE_NAME: &str = "regate53";
 
-/// Keeps a failure that persists, such as having no file descriptors left,
-/// from spinning the accept loop.
-const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
-
-/// Consecutive accept failures that end the endpoint, about ten seconds at
-/// `ACCEPT_RETRY_DELAY`: a cause that clears recovers well inside this.
-const ACCEPT_FAILURE_BUDGET: u32 = 100;
-
-#[derive(Debug, Clone, Copy)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+/// Optional: without an `[opentelemetry]` section, tracing stays local to
+/// stderr.
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct Settings {
-    /// Where `/metrics` is served.
-    pub(crate) listen: SocketAddr,
+    /// The collector's OTLP/HTTP traces endpoint. HTTP or HTTPS: a
+    /// collector is typically a private destination, unlike the public
+    /// feeds that require HTTPS.
+    pub(crate) endpoint: Url,
+    /// Fraction of queries traced, in `(0, 1]`.
+    pub(crate) sample_ratio: f64,
 }
 
-/// A bound `/metrics` listener.
+/// Keeps the installed tracer provider reachable so its last spans can be
+/// flushed. The global registry stores the provider in a `static` that is
+/// never dropped, so nothing else can ever shut the batch processor down.
 #[derive(Debug)]
-pub(crate) struct Endpoint {
-    addr: SocketAddr,
-    scrape_listener: TcpListener,
-    recorder_handle: PrometheusHandle,
-}
+pub struct TraceExport(SdkTracerProvider);
 
-impl Endpoint {
-    /// Installs the process's recorder if this is the first endpoint, and
-    /// binds `settings.listen` up front so a port in use fails startup.
+impl TraceExport {
+    /// Exports whatever the batch processor still holds. It exports on a
+    /// timer, so without this the last seconds before a shutdown — the ones
+    /// worth having — die with the process.
     ///
-    /// # Errors
-    ///
-    /// Fails if the recorder can't be installed or the address can't be bound.
-    pub(crate) fn bind(settings: Settings) -> Result<Self> {
-        let Settings { listen: addr } = settings;
-        let recorder_handle = recorder::handle()?;
-        let scrape_listener =
-            bind_tcp(addr).map_err(|source| TelemetryError::Bind { addr, source })?;
-        info!(%addr, "serving metrics");
-
-        Ok(Self {
-            addr,
-            scrape_listener,
-            recorder_handle,
-        })
-    }
-
-    /// For supervision and logs, such as `metrics listener 127.0.0.1:30154`.
-    pub(crate) fn name(&self) -> String {
-        format!("metrics listener {}", self.addr)
-    }
-
-    /// Serves scrapes until `shutdown` is cancelled.
-    ///
-    /// # Errors
-    ///
-    /// Fails if the listener gives up accepting connections, so that a
-    /// silently dead `/metrics` ends the process rather than going unnoticed.
-    pub(crate) async fn serve(self, shutdown: CancellationToken) -> Result<()> {
-        tokio::select! {
-            () = shutdown.cancelled() => Ok(()),
-            () = run_upkeep(&self.recorder_handle) => Ok(()),
-            err = serve_scrapes(&self.scrape_listener, &self.recorder_handle, self.addr) => Err(err),
+    /// A failure costs only those spans, so it is logged, not returned.
+    pub fn shutdown(self) {
+        if let Err(err) = self.0.shutdown() {
+            warn!(error = %ErrorChain(&err), "failed to flush traces");
         }
     }
 }
 
-/// The recorder needs this periodically to keep histograms current and
-/// bounded.
-async fn run_upkeep(recorder_handle: &PrometheusHandle) {
-    let mut upkeep_ticks = interval(UPKEEP_INTERVAL);
-    loop {
-        upkeep_ticks.tick().await;
-        recorder_handle.run_upkeep();
-    }
-}
+/// Installs the global `OTel` tracer provider, returning the handle that
+/// flushes it on shutdown, or `None` if `settings` is `None`, which leaves
+/// the default no-op provider in place.
+///
+/// Call once, from `main`, before `logging::init` builds the subscriber
+/// that reads back the tracer this installs: `tracing_opentelemetry`
+/// snapshots its tracer at construction, so installing the provider later
+/// would have no effect on the spans that subscriber emits.
+///
+/// Logs nothing, since no subscriber exists yet; `main` reports the outcome
+/// once logging is live.
+///
+/// # Errors
+///
+/// Fails if the OTLP exporter's HTTP client can't be built, such as when
+/// the system has no CA certificates. Never fails because the collector is
+/// unreachable: the exporter connects lazily, per export batch.
+pub(crate) fn install(settings: Option<Settings>) -> Result<Option<TraceExport>> {
+    let Some(Settings {
+        endpoint,
+        sample_ratio,
+    }) = settings
+    else {
+        return Ok(None);
+    };
 
-/// One scrape at a time: they're rare and quick, and each connection closes
-/// after its response. Returns only once the listener is past saving.
-async fn serve_scrapes(
-    scrape_listener: &TcpListener,
-    recorder_handle: &PrometheusHandle,
-    addr: SocketAddr,
-) -> TelemetryError {
-    let mut failures: u32 = 0;
-    loop {
-        match scrape_listener.accept().await {
-            Ok((stream, client)) => {
-                failures = 0;
-                scrape::serve(stream, client, recorder_handle).await;
-            }
-            Err(source) => {
-                failures += 1;
-                warn!(
-                    failures,
-                    of = ACCEPT_FAILURE_BUDGET,
-                    error = %ErrorChain(&source),
-                    "failed to accept metrics connection"
-                );
-                if failures >= ACCEPT_FAILURE_BUDGET {
-                    return TelemetryError::Accept { addr, source };
-                }
-                sleep(ACCEPT_RETRY_DELAY).await;
-            }
-        }
-    }
-}
+    let exporter = SpanExporter::builder()
+        .with_http()
+        .with_endpoint(endpoint.to_string())
+        .with_protocol(Protocol::HttpBinary)
+        .build()
+        .map_err(|source| TelemetryError::Build { source })?;
 
-fn bind_tcp(addr: SocketAddr) -> std::io::Result<TcpListener> {
-    let listener = StdTcpListener::bind(addr)?;
-    // tokio requires a non-blocking socket.
-    listener.set_nonblocking(true)?;
-    TcpListener::from_std(listener)
+    let resource = Resource::builder().with_service_name(SERVICE_NAME).build();
+    let tracer_provider = SdkTracerProvider::builder()
+        .with_resource(resource)
+        .with_sampler(Sampler::TraceIdRatioBased(sample_ratio))
+        .with_batch_exporter(exporter)
+        .build();
+
+    global::set_tracer_provider(tracer_provider.clone());
+    Ok(Some(TraceExport(tracer_provider)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn an_address_in_use_fails_to_bind() {
-        let taken = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = taken.local_addr().unwrap();
+    #[test]
+    fn is_a_no_op_when_unconfigured() {
+        assert!(install(None).unwrap().is_none());
+    }
 
-        let Err(err) = Endpoint::bind(Settings { listen: addr }) else {
-            panic!("binding a taken address should fail");
+    #[test]
+    fn installs_a_flushable_export_when_configured() {
+        let settings = Settings {
+            endpoint: "http://127.0.0.1:4318/v1/traces".parse().unwrap(),
+            sample_ratio: 1.0,
         };
-        assert!(matches!(err, TelemetryError::Bind { addr: failed, .. } if failed == addr));
+
+        let trace_export = install(Some(settings)).unwrap();
+
+        // Also stops the batch processor's thread rather than leaving it
+        // exporting for the rest of the test run.
+        trace_export
+            .expect("configuring `[opentelemetry]` installs trace export")
+            .shutdown();
     }
 }

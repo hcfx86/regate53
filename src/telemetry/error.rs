@@ -1,32 +1,11 @@
-use std::io;
-use std::net::SocketAddr;
-use std::sync::Arc;
-
-use metrics_exporter_prometheus::BuildError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub(crate) enum TelemetryError {
-    #[error("failed to install the metrics recorder")]
-    Recorder {
-        // Shared, since the one attempt per process is reported to every caller.
+    #[error("failed to build the OTLP span exporter")]
+    Build {
         #[source]
-        source: Arc<BuildError>,
-    },
-
-    #[error("failed to bind metrics listener `{addr}`")]
-    Bind {
-        addr: SocketAddr,
-        #[source]
-        source: io::Error,
-    },
-
-    /// The last failure of a run of them; the earlier ones were logged.
-    #[error("metrics listener `{addr}` stopped accepting connections")]
-    Accept {
-        addr: SocketAddr,
-        #[source]
-        source: io::Error,
+        source: opentelemetry_otlp::ExporterBuildError,
     },
 }
 

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use hickory_net::runtime::Time;
 use hickory_net::xfer::Protocol;
-use hickory_proto::op::{Header, HeaderCounts, Message, Metadata, ResponseCode};
+use hickory_proto::op::{Edns, Header, HeaderCounts, Message, Metadata, ResponseCode};
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponseBuilder;
 use tracing::{Instrument, Span, debug, info_span, trace, warn};
@@ -75,8 +75,9 @@ impl<F: Forward> Handler<F> {
 
         // The question comes from `request`, but the ID and flags from
         // `resolved_message`, so `resolver` must already have fixed those up.
+        let reply_edns = reply_edns(request, &resolved_message);
         let mut reply_builder = MessageResponseBuilder::from_message_request(request);
-        if let Some(edns) = resolved_message.edns.as_ref() {
+        if let Some(edns) = reply_edns.as_ref() {
             reply_builder.edns(edns);
         }
         let reply = reply_builder.build(
@@ -134,6 +135,22 @@ impl<F: Forward> RequestHandler for Handler<F> {
         .instrument(query_span(request))
         .await
     }
+}
+
+/// The OPT record to answer with, or `None` for a client that sent none,
+/// which RFC 6891 §7 says must not get one back.
+///
+/// The upstream's, capped at what the client advertised: hickory sizes the
+/// UDP reply from this record, so passing the upstream's size through would
+/// let a reply outgrow what the client can reassemble. RFC 6891 §6.2.3 reads
+/// anything under 512 as 512.
+fn reply_edns(request: &Request, resolved_message: &Message) -> Option<Edns> {
+    const MIN_PAYLOAD: u16 = 512;
+
+    let client_payload = request.edns.as_ref()?.max_payload().max(MIN_PAYLOAD);
+    let mut reply_edns = resolved_message.edns.clone()?;
+    reply_edns.set_max_payload(reply_edns.max_payload().min(client_payload));
+    Some(reply_edns)
 }
 
 /// The transport `request` arrived over, or `None` for a protocol this
@@ -207,4 +224,75 @@ fn unsent_reply_info(request: &Request, code: ResponseCode) -> ResponseInfo {
         metadata: error_metadata(request, code),
         counts: HeaderCounts::default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use hickory_proto::op::Query;
+    use hickory_proto::rr::{Name, RecordType};
+
+    use super::*;
+
+    const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353);
+
+    /// Round-tripped through the wire, so the OPT record is parsed the way a
+    /// real query's is.
+    fn request_advertising(max_payload: Option<u16>) -> Request {
+        let mut query = Message::query();
+        query.queries.push(Query::query(
+            Name::from_ascii("example.com.").unwrap(),
+            RecordType::A,
+        ));
+        if let Some(max_payload) = max_payload {
+            query.set_edns(edns(max_payload));
+        }
+        Request::from_bytes(query.to_vec().unwrap(), CLIENT, Protocol::Udp).unwrap()
+    }
+
+    fn answer_advertising(max_payload: u16) -> Message {
+        let mut answer = Message::query();
+        answer.set_edns(edns(max_payload));
+        answer
+    }
+
+    fn edns(max_payload: u16) -> Edns {
+        let mut edns = Edns::new();
+        edns.set_max_payload(max_payload);
+        edns
+    }
+
+    #[test]
+    fn a_client_that_sent_no_opt_record_gets_none_back() {
+        assert!(reply_edns(&request_advertising(None), &answer_advertising(4096)).is_none());
+    }
+
+    #[test]
+    fn an_upstream_may_not_raise_the_size_the_client_asked_for() {
+        let reply_edns = reply_edns(&request_advertising(Some(1232)), &answer_advertising(4096));
+
+        assert_eq!(reply_edns.map(|edns| edns.max_payload()), Some(1232));
+    }
+
+    #[test]
+    fn a_smaller_upstream_size_is_kept() {
+        let reply_edns = reply_edns(&request_advertising(Some(4096)), &answer_advertising(1232));
+
+        assert_eq!(reply_edns.map(|edns| edns.max_payload()), Some(1232));
+    }
+
+    #[test]
+    fn an_advertised_size_under_512_reads_as_512() {
+        let reply_edns = reply_edns(&request_advertising(Some(48)), &answer_advertising(4096));
+
+        assert_eq!(reply_edns.map(|edns| edns.max_payload()), Some(512));
+    }
+
+    #[test]
+    fn an_upstream_without_an_opt_record_yields_none() {
+        let reply_edns = reply_edns(&request_advertising(Some(1232)), &Message::query());
+
+        assert!(reply_edns.is_none());
+    }
 }

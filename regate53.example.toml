@@ -1,4 +1,5 @@
-# Example Regate53 configuration. Every setting is required.
+# Example Regate53 configuration. Every setting is required, except
+# `[opentelemetry]`, which is optional.
 # Durations use humantime syntax: "500ms", "3s", "5m", "24h".
 
 [server]
@@ -43,3 +44,10 @@ warm_set_size = 512
 [metrics]
 # Where Prometheus scrapes GET /metrics. Keep it off public interfaces.
 listen = "127.0.0.1:30154"
+
+# Optional: omit this section to disable trace export.
+# [opentelemetry]
+# The collector's OTLP/HTTP traces endpoint. HTTP or HTTPS.
+# endpoint = "http://127.0.0.1:4318/v1/traces"
+# Fraction of queries traced, in (0, 1].
+# sample_ratio = 1.0

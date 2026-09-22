@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 use metrics::{describe_gauge, gauge};
 use metrics_exporter_prometheus::{BuildError, Matcher, PrometheusBuilder, PrometheusHandle};
 
-use super::error::{Result, TelemetryError};
+use super::error::{MetricsEndpointError, Result};
 
 const BUILD_INFO: &str = "regate53_build_info";
 
@@ -22,7 +22,7 @@ pub(super) fn handle() -> Result<PrometheusHandle> {
     RECORDER
         .get_or_init(|| install().map_err(Arc::new))
         .clone()
-        .map_err(|source| TelemetryError::Recorder { source })
+        .map_err(|source| MetricsEndpointError::Recorder { source })
 }
 
 fn install() -> std::result::Result<PrometheusHandle, BuildError> {
@@ -57,12 +57,12 @@ mod tests {
     #[test]
     fn seconds_metrics_are_histograms() {
         let recorder_handle = handle().unwrap();
-        histogram!("regate53_telemetry_test_seconds").record(0.012);
+        histogram!("regate53_metrics_endpoint_test_seconds").record(0.012);
 
         let rendered = recorder_handle.render();
 
         assert!(
-            rendered.contains(r#"regate53_telemetry_test_seconds_bucket{le="0.025"} 1"#),
+            rendered.contains(r#"regate53_metrics_endpoint_test_seconds_bucket{le="0.025"} 1"#),
             "not a histogram:\n{rendered}"
         );
     }

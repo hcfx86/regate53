@@ -9,11 +9,11 @@ use tracing::trace;
 use super::Config;
 use super::error::{ConfigError, ErrorKind, Result};
 use super::file::{
-    BlocklistSection, CloudflareSection, ConfigFile, MetricsSection, PoolSection, ResolverSection,
-    ServerSection, UpstreamSection,
+    BlocklistSection, CloudflareSection, ConfigFile, MetricsSection, OpenTelemetrySection,
+    PoolSection, ResolverSection, ServerSection, UpstreamSection,
 };
 use crate::http::Url;
-use crate::{blocklist, cloudflare, pool, resolver, server, telemetry, upstream};
+use crate::{blocklist, cloudflare, metrics_endpoint, pool, resolver, server, telemetry, upstream};
 
 pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
     trace!("validating config");
@@ -24,7 +24,8 @@ pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
         blocklist: blocklist_settings(config_file.blocklist)?,
         pool: pool_settings(&config_file.pool)?,
         resolver: resolver_settings(config_file.resolver)?,
-        telemetry: telemetry_settings(config_file.metrics),
+        metrics_endpoint: metrics_endpoint_settings(config_file.metrics),
+        telemetry: telemetry_settings(config_file.opentelemetry)?,
     })
 }
 
@@ -79,10 +80,23 @@ fn resolver_settings(section: ResolverSection) -> Result<resolver::Settings> {
 }
 
 /// Serde has already parsed the one address; nothing is left to check.
-fn telemetry_settings(section: MetricsSection) -> telemetry::Settings {
-    telemetry::Settings {
+fn metrics_endpoint_settings(section: MetricsSection) -> metrics_endpoint::Settings {
+    metrics_endpoint::Settings {
         listen: section.listen,
     }
+}
+
+fn telemetry_settings(
+    section: Option<OpenTelemetrySection>,
+) -> Result<Option<telemetry::Settings>> {
+    section
+        .map(|section| {
+            Ok(telemetry::Settings {
+                endpoint: http_or_https_url("opentelemetry.endpoint", &section.endpoint)?,
+                sample_ratio: sample_ratio("opentelemetry.sample_ratio", section.sample_ratio)?,
+            })
+        })
+        .transpose()
 }
 
 fn non_empty<T>(field: &str, values: Vec<T>) -> Result<Vec<T>> {
@@ -133,6 +147,25 @@ fn https_urls(field: &str, urls: Vec<String>) -> Result<Vec<Url>> {
             Ok(url)
         })
         .collect()
+}
+
+fn http_or_https_url(field: &str, raw_url: &str) -> Result<Url> {
+    let url: Url = raw_url.parse().map_err(|source| ErrorKind::InvalidUrl {
+        field: field.to_owned(),
+        source: Box::new(source),
+    })?;
+    if !url.is_http_or_https() {
+        return Err(invalid(field, "must be an http or https URL"));
+    }
+    Ok(url)
+}
+
+fn sample_ratio(field: &str, value: f64) -> Result<f64> {
+    if value > 0.0 && value <= 1.0 {
+        Ok(value)
+    } else {
+        Err(invalid(field, "must be greater than 0 and at most 1"))
+    }
 }
 
 fn invalid(field: &str, reason: &'static str) -> ConfigError {
@@ -289,6 +322,46 @@ mod tests {
             rejection(&toml_text),
             ("cloudflare.ranges[1]".to_owned(), "must be an https URL")
         );
+    }
+
+    /// `[opentelemetry]` isn't in `FIXTURE`, since it's optional; inject it
+    /// first.
+    fn fixture_with_opentelemetry(opentelemetry_block: &str) -> String {
+        edited(
+            FIXTURE,
+            "[metrics]",
+            &format!("{opentelemetry_block}\n\n[metrics]"),
+        )
+    }
+
+    #[test]
+    fn rejects_unsupported_opentelemetry_scheme() {
+        let toml_text = fixture_with_opentelemetry(
+            "[opentelemetry]\nendpoint = \"ftp://collector.local/v1/traces\"\nsample_ratio = 1.0",
+        );
+        assert_eq!(
+            rejection(&toml_text),
+            (
+                "opentelemetry.endpoint".to_owned(),
+                "must be an http or https URL"
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_out_of_range_sample_ratio() {
+        for sample_ratio in ["0.0", "1.5", "-0.1"] {
+            let toml_text = fixture_with_opentelemetry(&format!(
+                "[opentelemetry]\nendpoint = \"http://collector.local:4318/v1/traces\"\nsample_ratio = {sample_ratio}"
+            ));
+            assert_eq!(
+                rejection(&toml_text),
+                (
+                    "opentelemetry.sample_ratio".to_owned(),
+                    "must be greater than 0 and at most 1"
+                )
+            );
+        }
     }
 
     #[test]

@@ -17,6 +17,9 @@ pub(crate) enum ErrorKind {
     Server(#[from] crate::server::ServerError),
 
     #[error(transparent)]
+    MetricsEndpoint(#[from] crate::metrics_endpoint::MetricsEndpointError),
+
+    #[error(transparent)]
     Telemetry(#[from] crate::telemetry::TelemetryError),
 
     #[error("task `{task}` exited while the server was running")]

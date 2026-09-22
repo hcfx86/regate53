@@ -10,11 +10,30 @@ use tracing::info;
 
 use crate::config::Config;
 use crate::error::{Error, ErrorKind};
+use crate::metrics_endpoint::Endpoint;
 use crate::resolver::Resolver;
 use crate::server;
-use crate::telemetry::Endpoint;
+use crate::telemetry::{self, TraceExport};
 use crate::upstream::Upstream;
 use tasks::Tasks;
+
+/// Installs `OTel` trace export from `config`'s `[opentelemetry]` section,
+/// returning the handle to flush it with, or `None` if the section was
+/// omitted. `Config`'s per-module settings aren't visible outside the crate,
+/// so this is also how `main` learns whether trace export is on.
+///
+/// Call once, from `main`, **before** `logging::init`, and shut the handle
+/// down once serving ends, or the last spans never leave the process.
+///
+/// # Errors
+///
+/// Fails if the OTLP exporter's HTTP client can't be built, such as when
+/// the system has no CA certificates. Never fails because the collector is
+/// unreachable.
+pub fn install_tracing(config: &Config) -> Result<Option<TraceExport>, Error> {
+    telemetry::install(config.telemetry().cloned())
+        .map_err(|source| ErrorKind::Telemetry(source).into())
+}
 
 /// Serves DNS until `shutdown` resolves, then stops.
 ///
@@ -25,7 +44,8 @@ use tasks::Tasks;
 /// is meant to be running.
 pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
     // First, so the recorder is installed before any module records.
-    let metrics_endpoint = Endpoint::bind(*config.telemetry()).map_err(ErrorKind::Telemetry)?;
+    let metrics_endpoint =
+        Endpoint::bind(*config.metrics_endpoint()).map_err(ErrorKind::MetricsEndpoint)?;
     let upstream = Upstream::new(config.upstream().clone());
     let resolver = Resolver::new(config.resolver().clone(), upstream);
     let listeners = server::bind(config.server().clone(), resolver).map_err(ErrorKind::Server)?;
@@ -38,7 +58,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
             metrics_endpoint
                 .serve(cancel_token)
                 .await
-                .map_err(|source| ErrorKind::Telemetry(source).into())
+                .map_err(|source| ErrorKind::MetricsEndpoint(source).into())
         }
     });
     for listener in listeners {
@@ -64,4 +84,61 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     let drain_result = tasks.drain().await;
 
     serve_result.and(drain_result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Owned by this test, not `config`'s: only `[opentelemetry]` varies.
+    const FIXTURE: &str = r#"
+[server]
+listen = ["0.0.0.0:0"]
+tcp_idle_timeout = "5s"
+
+[upstream]
+servers = ["8.8.8.8:53"]
+timeout = "2s"
+
+[cloudflare]
+ranges = ["https://www.cloudflare.com/ips-v4"]
+refresh = "24h"
+
+[blocklist]
+feeds = ["https://hayahora.futbol/estado/blocked-any.txt"]
+refresh = "3m"
+
+[pool]
+size = 8
+refresh = "5m"
+probe_host = "cloudflare.com"
+probe_timeout = "3s"
+
+[resolver]
+rewritten_ttl = "60s"
+warm_set_size = 512
+
+[metrics]
+listen = "127.0.0.1:0"
+"#;
+
+    #[test]
+    fn install_tracing_is_a_no_op_without_opentelemetry_section() {
+        let config: Config = FIXTURE.parse().unwrap();
+        assert!(install_tracing(&config).unwrap().is_none());
+    }
+
+    #[test]
+    fn install_tracing_hands_back_a_handle_when_configured() {
+        let toml_text = format!(
+            "{FIXTURE}\n[opentelemetry]\nendpoint = \"http://127.0.0.1:4318/v1/traces\"\nsample_ratio = 1.0\n"
+        );
+        let config: Config = toml_text.parse().unwrap();
+
+        let trace_export = install_tracing(&config).unwrap();
+
+        trace_export
+            .expect("configuring `[opentelemetry]` installs trace export")
+            .shutdown();
+    }
 }

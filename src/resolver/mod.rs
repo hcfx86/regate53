@@ -7,7 +7,7 @@ use std::future::Future;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use hickory_proto::op::Message;
+use hickory_proto::op::{Message, MessageType};
 
 pub(crate) use error::{ResolverError, Result};
 
@@ -92,6 +92,9 @@ impl<F: Forward> Resolver<F> {
         reply.queries.clone_from(&query.queries);
         reply.metadata.recursion_desired = query.metadata.recursion_desired;
         reply.metadata.recursion_available = true;
+        // `server` encodes this header as it comes, so an upstream answering
+        // with QR unset would otherwise reach the client as a query.
+        reply.metadata.message_type = MessageType::Response;
 
         Ok(reply)
     }
@@ -199,6 +202,9 @@ mod tests {
         assert_eq!(reply.queries, request.queries);
         assert!(reply.metadata.recursion_desired);
         assert!(reply.metadata.recursion_available);
+        // `Canned` answers with a query-shaped message, as a broken upstream
+        // would.
+        assert_eq!(reply.metadata.message_type, MessageType::Response);
     }
 
     /// The rewrite step must keep this true for every answer it leaves alone.

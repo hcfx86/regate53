@@ -105,6 +105,10 @@ impl Url {
     pub(crate) fn is_https(&self) -> bool {
         self.0.scheme() == "https"
     }
+
+    pub(crate) fn is_http_or_https(&self) -> bool {
+        matches!(self.0.scheme(), "http" | "https")
+    }
 }
 
 impl FromStr for Url {
@@ -142,6 +146,20 @@ mod tests {
     fn detects_non_https_scheme() {
         let url: Url = "http://www.cloudflare.com/ips-v4".parse().unwrap();
         assert!(!url.is_https());
+    }
+
+    #[test]
+    fn accepts_http_or_https() {
+        let http: Url = "http://collector.local:4318/v1/traces".parse().unwrap();
+        let https: Url = "https://collector.local:4318/v1/traces".parse().unwrap();
+        assert!(http.is_http_or_https());
+        assert!(https.is_http_or_https());
+    }
+
+    #[test]
+    fn rejects_other_schemes() {
+        let url: Url = "ftp://collector.local/v1/traces".parse().unwrap();
+        assert!(!url.is_http_or_https());
     }
 
     #[tokio::test]

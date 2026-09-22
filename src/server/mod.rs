@@ -127,12 +127,14 @@ impl<F: Forward> Listener<F> {
             } => hickory_server.register_listener(listener, idle_timeout, TCP_RESPONSE_QUEUE),
         }
 
-        let stopped_early = tokio::select! {
+        // Only reported, not acted on: `block_until_done` borrows the server
+        // for the whole select, and stopping it needs that borrow released.
+        let early_stop = tokio::select! {
             () = shutdown.cancelled() => None,
             result = hickory_server.block_until_done() => Some(result),
         };
 
-        match stopped_early {
+        match early_stop {
             None => hickory_server
                 .shutdown_gracefully()
                 .await

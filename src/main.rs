@@ -32,19 +32,43 @@ struct Cli {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    logging::init(cli.log_level);
-
-    info!(version = %VERSION, "starting regate53");
-
+    // Both run before logging: the subscriber snapshots the tracer installed
+    // here, and neither failure could be logged before it exists.
     let config = match Config::load(&cli.config) {
         Ok(config) => config,
         Err(err) => {
-            error!(error = %ErrorChain(&err), "failed to load config");
+            eprintln!("failed to load config: {}", ErrorChain(&err));
             return ExitCode::FAILURE;
         }
     };
-    info!(path = %cli.config.display(), "loaded config");
+    let trace_export = match regate53::install_tracing(&config) {
+        Ok(trace_export) => trace_export,
+        Err(err) => {
+            eprintln!("failed to install trace export: {}", ErrorChain(&err));
+            return ExitCode::FAILURE;
+        }
+    };
 
+    logging::init(cli.log_level, trace_export.is_some());
+
+    info!(version = %VERSION, "starting regate53");
+    info!(path = %cli.config.display(), "loaded config");
+    if trace_export.is_some() {
+        info!("exporting traces");
+    }
+
+    let exit_code = serve(config).await;
+
+    // After every exit path, so a failure's own spans are exported too.
+    if let Some(trace_export) = trace_export {
+        trace_export.shutdown();
+    }
+    exit_code
+}
+
+/// Serves until a shutdown signal arrives, reporting any failure as the exit
+/// code.
+async fn serve(config: Config) -> ExitCode {
     // Registered before serving, so a handler that won't install fails
     // startup instead of reading as a shutdown that was never asked for.
     let shutdown_signal = match shutdown_signals() {

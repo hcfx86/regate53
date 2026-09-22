@@ -6,12 +6,14 @@ mod cloudflare;
 mod config;
 mod error;
 mod http;
+mod metrics_endpoint;
 mod pool;
 mod resolver;
 mod server;
 mod telemetry;
 mod upstream;
 
-pub use app::run;
+pub use app::{install_tracing, run};
 pub use config::{Config, ConfigError};
 pub use error::{Error, ErrorChain};
+pub use telemetry::TraceExport;

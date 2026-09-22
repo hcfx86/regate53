@@ -10,7 +10,7 @@ use std::str::FromStr;
 
 use tracing::debug;
 
-use crate::{blocklist, cloudflare, pool, resolver, server, telemetry, upstream};
+use crate::{blocklist, cloudflare, metrics_endpoint, pool, resolver, server, telemetry, upstream};
 
 pub use error::ConfigError;
 use error::ErrorKind;
@@ -35,7 +35,8 @@ pub struct Config {
     #[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
     pool: pool::Settings,
     resolver: resolver::Settings,
-    telemetry: telemetry::Settings,
+    metrics_endpoint: metrics_endpoint::Settings,
+    telemetry: Option<telemetry::Settings>,
 }
 
 impl Config {
@@ -94,8 +95,12 @@ impl Config {
         &self.resolver
     }
 
-    pub(crate) fn telemetry(&self) -> &telemetry::Settings {
-        &self.telemetry
+    pub(crate) fn metrics_endpoint(&self) -> &metrics_endpoint::Settings {
+        &self.metrics_endpoint
+    }
+
+    pub(crate) fn telemetry(&self) -> Option<&telemetry::Settings> {
+        self.telemetry.as_ref()
     }
 }
 
@@ -234,10 +239,30 @@ listen = "127.0.0.1:30154"
             }
         );
         assert_eq!(
-            config.telemetry(),
-            &telemetry::Settings {
+            config.metrics_endpoint(),
+            &metrics_endpoint::Settings {
                 listen: "127.0.0.1:30154".parse().unwrap(),
             }
+        );
+        assert_eq!(config.telemetry(), None);
+    }
+
+    #[test]
+    fn parses_optional_opentelemetry_section() {
+        let toml_text = edited(
+            FIXTURE,
+            "[metrics]",
+            "[opentelemetry]\nendpoint = \"http://collector.local:4318/v1/traces\"\nsample_ratio = 0.1\n\n[metrics]",
+        );
+
+        let config: Config = toml_text.parse().unwrap();
+
+        assert_eq!(
+            config.telemetry(),
+            Some(&telemetry::Settings {
+                endpoint: "http://collector.local:4318/v1/traces".parse().unwrap(),
+                sample_ratio: 0.1,
+            })
         );
     }
 
