@@ -20,6 +20,14 @@ pub(crate) enum TelemetryError {
         #[source]
         source: io::Error,
     },
+
+    /// The last failure of a run of them; the earlier ones were logged.
+    #[error("metrics listener `{addr}` stopped accepting connections")]
+    Accept {
+        addr: SocketAddr,
+        #[source]
+        source: io::Error,
+    },
 }
 
 pub(crate) type Result<T> = std::result::Result<T, TelemetryError>;

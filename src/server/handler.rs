@@ -13,6 +13,14 @@ use super::metrics;
 use crate::error::ErrorChain;
 use crate::resolver::{Forward, Resolver, Transport};
 
+/// Whether a reply reached the client. A reply that couldn't be sent is still
+/// counted, so the failure shows up in the metrics rather than only in a log.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Delivery {
+    Sent,
+    Unsent,
+}
+
 /// Answers hickory's requests out of the [`Resolver`], which every listener
 /// shares.
 #[derive(Debug)]
@@ -41,7 +49,7 @@ impl<F: Forward> Handler<F> {
         &self,
         request: &Request,
         mut response_handle: R,
-    ) -> ResponseInfo {
+    ) -> (ResponseInfo, Delivery) {
         let Some(transport) = transport(request) else {
             return send_error(request, ResponseCode::NotImp, response_handle).await;
         };
@@ -85,10 +93,13 @@ impl<F: Forward> Handler<F> {
             "sending reply"
         );
         match response_handle.send_response(reply).await {
-            Ok(response_info) => response_info,
+            Ok(response_info) => (response_info, Delivery::Sent),
             Err(source) => {
                 warn!(error = %ErrorChain(&source), "failed to send response");
-                unsent_reply_info(request, ResponseCode::ServFail)
+                (
+                    unsent_reply_info(request, ResponseCode::ServFail),
+                    Delivery::Unsent,
+                )
             }
         }
     }
@@ -104,9 +115,14 @@ impl<F: Forward> RequestHandler for Handler<F> {
     ) -> ResponseInfo {
         async {
             let started = Instant::now();
-            let response_info = self.answer(request, response_handle).await;
+            let (response_info, delivery) = self.answer(request, response_handle).await;
             let elapsed = started.elapsed();
-            metrics::reply(request.protocol(), response_info.response_code, elapsed);
+            metrics::reply(
+                request.protocol(),
+                response_info.response_code,
+                delivery,
+                elapsed,
+            );
             debug!(
                 code = ?response_info.response_code,
                 answers = response_info.counts().answers,
@@ -155,9 +171,9 @@ async fn send_error<R: ResponseHandler>(
     request: &Request,
     code: ResponseCode,
     mut response_handle: R,
-) -> ResponseInfo {
-    let mut reply_metadata = Metadata::response_from_request(&request.metadata);
-    reply_metadata.response_code = code;
+) -> (ResponseInfo, Delivery) {
+    let mut reply_metadata = error_metadata(request, code);
+    // Even a failed reply reports that this server recurses.
     reply_metadata.recursion_available = true;
 
     trace!(?code, "sending error reply");
@@ -169,20 +185,26 @@ async fn send_error<R: ResponseHandler>(
         iter::empty(),
     );
     match response_handle.send_response(reply).await {
-        Ok(response_info) => response_info,
+        Ok(response_info) => (response_info, Delivery::Sent),
         Err(source) => {
             warn!(error = %ErrorChain(&source), ?code, "failed to send error response");
-            unsent_reply_info(request, code)
+            (unsent_reply_info(request, code), Delivery::Unsent)
         }
     }
 }
 
-/// What to report when the reply could not even be sent.
-fn unsent_reply_info(request: &Request, code: ResponseCode) -> ResponseInfo {
+/// Metadata for a reply carrying `code` and no records.
+fn error_metadata(request: &Request, code: ResponseCode) -> Metadata {
     let mut reply_metadata = Metadata::response_from_request(&request.metadata);
     reply_metadata.response_code = code;
+    reply_metadata
+}
+
+/// What to report when the reply could not even be sent. RA is left unset
+/// because this is never encoded; only its response code is read.
+fn unsent_reply_info(request: &Request, code: ResponseCode) -> ResponseInfo {
     ResponseInfo::from(Header {
-        metadata: reply_metadata,
+        metadata: error_metadata(request, code),
         counts: HeaderCounts::default(),
     })
 }

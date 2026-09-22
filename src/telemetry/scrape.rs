@@ -12,13 +12,17 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tracing::debug;
 
 use crate::error::ErrorChain;
 
-/// Scrapes are served one at a time, so a stalled client has to be dropped
-/// well within Prometheus's default 10s scrape timeout.
+/// Drops a client that connects and then says nothing.
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Bounds the write too, which hyper doesn't, so a client that stops reading
+/// can't hold the one scrape slot past Prometheus's default 10s timeout.
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 const TEXT_FORMAT: &str = "text/plain; version=0.0.4; charset=utf-8";
 
@@ -28,7 +32,7 @@ pub(super) async fn serve(
     client: SocketAddr,
     recorder_handle: &PrometheusHandle,
 ) {
-    let service = service_fn(|request| {
+    let service = service_fn(move |request| {
         let response = respond(&request, recorder_handle);
         debug!(
             %client,
@@ -39,14 +43,16 @@ pub(super) async fn serve(
         );
         ready(Ok::<_, Infallible>(response))
     });
-    let connection_result = http1::Builder::new()
+    let connection = http1::Builder::new()
         .keep_alive(false)
         .timer(TokioTimer::new())
         .header_read_timeout(HEADER_READ_TIMEOUT)
-        .serve_connection(TokioIo::new(stream), service)
-        .await;
-    if let Err(err) = connection_result {
-        debug!(error = %ErrorChain(&err), "metrics connection failed");
+        .serve_connection(TokioIo::new(stream), service);
+
+    match timeout(CONNECTION_TIMEOUT, connection).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => debug!(%client, error = %ErrorChain(&err), "metrics connection failed"),
+        Err(_) => debug!(%client, "metrics connection timed out"),
     }
 }
 

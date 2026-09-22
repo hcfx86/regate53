@@ -22,7 +22,7 @@ pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
         upstream: upstream_settings(config_file.upstream)?,
         cloudflare: cloudflare_settings(config_file.cloudflare)?,
         blocklist: blocklist_settings(config_file.blocklist)?,
-        pool: pool_settings(config_file.pool)?,
+        pool: pool_settings(&config_file.pool)?,
         resolver: resolver_settings(config_file.resolver)?,
         telemetry: telemetry_settings(config_file.metrics),
     })
@@ -57,11 +57,12 @@ fn blocklist_settings(section: BlocklistSection) -> Result<blocklist::Settings> 
     })
 }
 
-fn pool_settings(section: PoolSection) -> Result<pool::Settings> {
+/// By reference, since trimming `probe_host` copies it rather than taking it.
+fn pool_settings(section: &PoolSection) -> Result<pool::Settings> {
     Ok(pool::Settings {
         size: non_zero_usize("pool.size", section.size)?,
         refresh: non_zero_duration("pool.refresh", section.refresh)?,
-        probe_host: non_blank("pool.probe_host", section.probe_host)?,
+        probe_host: non_blank("pool.probe_host", &section.probe_host)?,
         probe_timeout: non_zero_duration("pool.probe_timeout", section.probe_timeout)?,
     })
 }
@@ -91,11 +92,14 @@ fn non_empty<T>(field: &str, values: Vec<T>) -> Result<Vec<T>> {
     Ok(values)
 }
 
-fn non_blank(field: &str, value: String) -> Result<String> {
-    if value.trim().is_empty() {
+/// Trimmed, since modules trust their settings and would carry the padding
+/// into whatever they use the value for.
+fn non_blank(field: &str, value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
         return Err(invalid(field, "must not be empty"));
     }
-    Ok(value)
+    Ok(trimmed.to_owned())
 }
 
 fn non_zero_duration(field: &str, duration: Duration) -> Result<Duration> {
@@ -231,6 +235,21 @@ mod tests {
                 (field.to_owned(), "must be greater than 0")
             );
         }
+    }
+
+    /// Padding would otherwise reach `pool` and fail every TLS probe with an
+    /// error that looks nothing like a config typo.
+    #[test]
+    fn trims_probe_host() {
+        let toml_text = edited(
+            FIXTURE,
+            r#"probe_host = "cloudflare.com""#,
+            r#"probe_host = "  cloudflare.com  ""#,
+        );
+
+        let config: Config = toml_text.parse().unwrap();
+
+        assert_eq!(config.pool().probe_host, "cloudflare.com");
     }
 
     #[test]

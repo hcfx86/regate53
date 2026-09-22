@@ -49,6 +49,8 @@ impl Transport {
 
 pub(crate) struct Upstream {
     settings: Settings,
+    /// One per `settings.servers`, in the same order.
+    server_labels: Vec<metrics::ServerLabel>,
     /// Must outlive every query: it owns the tasks driving TCP exchanges, and
     /// dropping it aborts them.
     runtime_provider: TokioRuntimeProvider,
@@ -67,6 +69,7 @@ impl Upstream {
     pub(crate) fn new(settings: Settings) -> Self {
         metrics::describe();
         Self {
+            server_labels: metrics::server_labels(&settings.servers),
             settings,
             runtime_provider: TokioRuntimeProvider::new(),
         }
@@ -84,12 +87,13 @@ impl Upstream {
         let servers = &self.settings.servers;
         let mut first_failure = None;
 
-        for (index, &server) in servers.iter().enumerate() {
+        for (index, (&server, server_label)) in servers.iter().zip(&self.server_labels).enumerate()
+        {
             let attempt = index + 1;
             let started = Instant::now();
             let attempt_result = self.forward_to(server, query, transport).await;
             let elapsed = started.elapsed();
-            metrics::attempt(server, transport, &attempt_result, elapsed);
+            metrics::attempt(server_label, transport, &attempt_result, elapsed);
 
             match attempt_result {
                 Ok(response) if reports_failure(&response) => {
@@ -105,6 +109,8 @@ impl Upstream {
                 }
                 Ok(response) => {
                     debug!(
+                        attempt,
+                        of = servers.len(),
                         %server,
                         code = ?response.metadata.response_code,
                         ?elapsed,
@@ -115,6 +121,7 @@ impl Upstream {
                 Err(err) => warn!(
                     attempt,
                     of = servers.len(),
+                    %server,
                     ?elapsed,
                     error = %ErrorChain(&err),
                     "upstream attempt failed"

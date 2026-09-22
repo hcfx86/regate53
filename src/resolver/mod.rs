@@ -51,8 +51,8 @@ pub(crate) trait Forward: Send + Sync + 'static {
 
 /// The pipeline between the listener and the upstream resolvers.
 ///
-/// Not `Clone` on purpose: the warm loop will share the cache through an
-/// `Arc` handle, not a copy.
+/// Shared between listeners through an `Arc` rather than cloned, so that
+/// state held here stays shared however much of it there is.
 #[derive(Debug)]
 pub(crate) struct Resolver<F> {
     #[expect(

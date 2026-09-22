@@ -590,7 +590,11 @@ async fn records_replies_and_exhausted_upstreams() {
     let expected: [(&str, &[(&str, &str)]); 3] = [
         (
             "regate53_responses_total",
-            &[("transport", "udp"), ("rcode", "servfail")],
+            &[
+                ("transport", "udp"),
+                ("rcode", "servfail"),
+                ("outcome", "sent"),
+            ],
         ),
         (
             "regate53_query_duration_seconds_count",

@@ -1,5 +1,7 @@
 mod logging;
 
+use std::future::Future;
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -43,7 +45,21 @@ async fn main() -> ExitCode {
     };
     info!(path = %cli.config.display(), "loaded config");
 
-    if let Err(err) = regate53::run(config, shutdown()).await {
+    // Registered before serving, so a handler that won't install fails
+    // startup instead of reading as a shutdown that was never asked for.
+    let shutdown_signal = match shutdown_signals() {
+        Ok(shutdown_signal) => shutdown_signal,
+        Err(err) => {
+            error!(error = %ErrorChain(&err), "failed to listen for shutdown signals");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let shutdown = async move {
+        let signal = shutdown_signal.await;
+        info!(%signal, "received shutdown signal");
+    };
+    if let Err(err) = regate53::run(config, shutdown).await {
         error!(error = %ErrorChain(&err), "failed while serving");
         return ExitCode::FAILURE;
     }
@@ -52,22 +68,21 @@ async fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Resolves on SIGINT or SIGTERM, whichever arrives first.
-async fn shutdown() {
-    let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(sigterm) => sigterm,
-        Err(err) => {
-            // SIGINT still works, but the service manager can't stop us cleanly.
-            error!(error = %ErrorChain(&err), "failed to listen for SIGTERM");
-            return;
-        }
-    };
+/// A future resolving with the name of the first of SIGINT and SIGTERM to
+/// arrive.
+///
+/// # Errors
+///
+/// Fails if either handler can't be registered, which would otherwise leave
+/// the process with no way for its service manager to stop it.
+fn shutdown_signals() -> io::Result<impl Future<Output = &'static str>> {
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
 
-    tokio::select! {
-        result = tokio::signal::ctrl_c() => match result {
-            Ok(()) => info!(signal = %"SIGINT", "received shutdown signal"),
-            Err(err) => error!(error = %ErrorChain(&err), "failed to listen for SIGINT"),
-        },
-        _ = sigterm.recv() => info!(signal = %"SIGTERM", "received shutdown signal"),
-    }
+    Ok(async move {
+        tokio::select! {
+            _ = sigint.recv() => "SIGINT",
+            _ = sigterm.recv() => "SIGTERM",
+        }
+    })
 }

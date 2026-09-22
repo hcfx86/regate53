@@ -1,15 +1,19 @@
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_net::NetError;
 use hickory_proto::op::Message;
-use metrics::{Unit, counter, describe_counter, describe_histogram, histogram};
+use metrics::{SharedString, Unit, counter, describe_counter, describe_histogram, histogram};
 
 use super::{Result, Transport, UpstreamError, reports_failure};
 
 const UPSTREAM_REQUESTS: &str = "regate53_upstream_requests_total";
 const UPSTREAM_DURATION: &str = "regate53_upstream_duration_seconds";
 const UPSTREAM_EXHAUSTED: &str = "regate53_upstream_exhausted_total";
+
+/// The `server` label of one configured resolver.
+pub(super) type ServerLabel = Arc<str>;
 
 pub(super) fn describe() {
     describe_counter!(
@@ -29,21 +33,40 @@ pub(super) fn describe() {
     );
 }
 
+/// Built once, since every attempt on the query path would otherwise format
+/// the same fixed set of addresses again.
+pub(super) fn server_labels(servers: &[SocketAddr]) -> Vec<ServerLabel> {
+    servers
+        .iter()
+        .map(|server| ServerLabel::from(server.to_string()))
+        .collect()
+}
+
 pub(super) fn attempt(
-    server: SocketAddr,
+    server_label: &ServerLabel,
     transport: Transport,
     attempt_result: &Result<Message>,
     elapsed: Duration,
 ) {
-    let server = server.to_string();
     let transport = transport.as_str();
-    counter!(UPSTREAM_REQUESTS, "server" => server.clone(), "transport" => transport, "outcome" => outcome(attempt_result))
-        .increment(1);
-    histogram!(UPSTREAM_DURATION, "server" => server, "transport" => transport).record(elapsed);
+    counter!(
+        UPSTREAM_REQUESTS,
+        "server" => shared(server_label),
+        "transport" => transport,
+        "outcome" => outcome(attempt_result),
+    )
+    .increment(1);
+    histogram!(UPSTREAM_DURATION, "server" => shared(server_label), "transport" => transport)
+        .record(elapsed);
 }
 
 pub(super) fn exhausted(transport: Transport) {
     counter!(UPSTREAM_EXHAUSTED, "transport" => transport.as_str()).increment(1);
+}
+
+/// Shares the one allocation with the recorder rather than copying it.
+fn shared(server_label: &ServerLabel) -> SharedString {
+    SharedString::from(Arc::clone(server_label))
 }
 
 fn outcome(attempt_result: &Result<Message>) -> &'static str {

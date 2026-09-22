@@ -35,8 +35,10 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     tasks.spawn(metrics_endpoint.name(), {
         let cancel_token = cancel_token.clone();
         async move {
-            metrics_endpoint.serve(cancel_token).await;
-            Ok(())
+            metrics_endpoint
+                .serve(cancel_token)
+                .await
+                .map_err(|source| ErrorKind::Telemetry(source).into())
         }
     });
     for listener in listeners {

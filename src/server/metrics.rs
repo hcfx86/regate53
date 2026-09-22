@@ -4,6 +4,8 @@ use hickory_net::xfer::Protocol;
 use hickory_proto::op::ResponseCode;
 use metrics::{Unit, counter, describe_counter, describe_histogram, histogram};
 
+use super::handler::Delivery;
+
 const RESPONSES: &str = "regate53_responses_total";
 const QUERY_DURATION: &str = "regate53_query_duration_seconds";
 
@@ -11,7 +13,7 @@ pub(super) fn describe() {
     describe_counter!(
         RESPONSES,
         Unit::Count,
-        "Replies sent, by transport and response code."
+        "Replies built, by transport, response code and whether they were sent."
     );
     describe_histogram!(
         QUERY_DURATION,
@@ -20,10 +22,23 @@ pub(super) fn describe() {
     );
 }
 
-pub(super) fn reply(protocol: Protocol, code: ResponseCode, elapsed: Duration) {
+pub(super) fn reply(protocol: Protocol, code: ResponseCode, delivery: Delivery, elapsed: Duration) {
     let transport = transport_label(protocol);
-    counter!(RESPONSES, "transport" => transport, "rcode" => rcode_label(code)).increment(1);
+    counter!(
+        RESPONSES,
+        "transport" => transport,
+        "rcode" => rcode_label(code),
+        "outcome" => delivery_label(delivery),
+    )
+    .increment(1);
     histogram!(QUERY_DURATION, "transport" => transport).record(elapsed);
+}
+
+fn delivery_label(delivery: Delivery) -> &'static str {
+    match delivery {
+        Delivery::Sent => "sent",
+        Delivery::Unsent => "unsent",
+    }
 }
 
 fn transport_label(protocol: Protocol) -> &'static str {

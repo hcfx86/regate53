@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::net::TcpListener;
-use tokio::time::interval;
+use tokio::time::{interval, sleep};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -19,6 +19,14 @@ pub(crate) use error::{Result, TelemetryError};
 
 /// The interval the exporter's own listener uses.
 const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Keeps a failure that persists, such as having no file descriptors left,
+/// from spinning the accept loop.
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Consecutive accept failures that end the endpoint, about ten seconds at
+/// `ACCEPT_RETRY_DELAY`: a cause that clears recovers well inside this.
+const ACCEPT_FAILURE_BUDGET: u32 = 100;
 
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
@@ -62,11 +70,16 @@ impl Endpoint {
     }
 
     /// Serves scrapes until `shutdown` is cancelled.
-    pub(crate) async fn serve(self, shutdown: CancellationToken) {
+    ///
+    /// # Errors
+    ///
+    /// Fails if the listener gives up accepting connections, so that a
+    /// silently dead `/metrics` ends the process rather than going unnoticed.
+    pub(crate) async fn serve(self, shutdown: CancellationToken) -> Result<()> {
         tokio::select! {
-            () = shutdown.cancelled() => {}
-            () = run_upkeep(&self.recorder_handle) => {}
-            () = serve_scrapes(&self.scrape_listener, &self.recorder_handle) => {}
+            () = shutdown.cancelled() => Ok(()),
+            () = run_upkeep(&self.recorder_handle) => Ok(()),
+            err = serve_scrapes(&self.scrape_listener, &self.recorder_handle, self.addr) => Err(err),
         }
     }
 }
@@ -82,12 +95,32 @@ async fn run_upkeep(recorder_handle: &PrometheusHandle) {
 }
 
 /// One scrape at a time: they're rare and quick, and each connection closes
-/// after its response.
-async fn serve_scrapes(scrape_listener: &TcpListener, recorder_handle: &PrometheusHandle) {
+/// after its response. Returns only once the listener is past saving.
+async fn serve_scrapes(
+    scrape_listener: &TcpListener,
+    recorder_handle: &PrometheusHandle,
+    addr: SocketAddr,
+) -> TelemetryError {
+    let mut failures: u32 = 0;
     loop {
         match scrape_listener.accept().await {
-            Ok((stream, client)) => scrape::serve(stream, client, recorder_handle).await,
-            Err(err) => warn!(error = %ErrorChain(&err), "failed to accept metrics connection"),
+            Ok((stream, client)) => {
+                failures = 0;
+                scrape::serve(stream, client, recorder_handle).await;
+            }
+            Err(source) => {
+                failures += 1;
+                warn!(
+                    failures,
+                    of = ACCEPT_FAILURE_BUDGET,
+                    error = %ErrorChain(&source),
+                    "failed to accept metrics connection"
+                );
+                if failures >= ACCEPT_FAILURE_BUDGET {
+                    return TelemetryError::Accept { addr, source };
+                }
+                sleep(ACCEPT_RETRY_DELAY).await;
+            }
         }
     }
 }

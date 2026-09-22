@@ -71,6 +71,8 @@ pub(super) struct ResolverSection {
     pub(super) warm_set_size: usize,
 }
 
+/// Builds `telemetry`'s settings: a crate module named `metrics` would clash
+/// with the `metrics` crate, so only the section keeps the operator's name.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MetricsSection {
