@@ -142,12 +142,11 @@ impl<F: Forward> RequestHandler for Handler<F> {
 ///
 /// The upstream's, capped at what the client advertised: hickory sizes the
 /// UDP reply from this record, so passing the upstream's size through would
-/// let a reply outgrow what the client can reassemble. RFC 6891 §6.2.3 reads
-/// anything under 512 as 512.
+/// let a reply outgrow what the client can reassemble. Neither size needs
+/// flooring at 512: hickory applies RFC 6891 §6.2.3 itself, both when parsing
+/// an OPT record and in `set_max_payload`.
 fn reply_edns(request: &Request, resolved_message: &Message) -> Option<Edns> {
-    const MIN_PAYLOAD: u16 = 512;
-
-    let client_payload = request.edns.as_ref()?.max_payload().max(MIN_PAYLOAD);
+    let client_payload = request.edns.as_ref()?.max_payload();
     let mut reply_edns = resolved_message.edns.clone()?;
     reply_edns.set_max_payload(reply_edns.max_payload().min(client_payload));
     Some(reply_edns)
@@ -280,13 +279,6 @@ mod tests {
         let reply_edns = reply_edns(&request_advertising(Some(4096)), &answer_advertising(1232));
 
         assert_eq!(reply_edns.map(|edns| edns.max_payload()), Some(1232));
-    }
-
-    #[test]
-    fn an_advertised_size_under_512_reads_as_512() {
-        let reply_edns = reply_edns(&request_advertising(Some(48)), &answer_advertising(4096));
-
-        assert_eq!(reply_edns.map(|edns| edns.max_payload()), Some(512));
     }
 
     #[test]

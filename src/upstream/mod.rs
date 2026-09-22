@@ -31,7 +31,7 @@ pub(crate) struct Settings {
 
 /// `resolver` keeps its own copy of this enum, since it may not depend on
 /// this module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Transport {
     Udp,
     Tcp,

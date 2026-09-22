@@ -40,10 +40,7 @@ impl Tasks {
         };
         match joined {
             // The task's own error already names it.
-            Ok((id, Err(err))) => {
-                self.take_name(id);
-                err
-            }
+            Ok((_, Err(err))) => err,
             Ok((id, Ok(()))) => ErrorKind::TaskExited {
                 task: self.take_name(id),
             }

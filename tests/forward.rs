@@ -26,6 +26,7 @@ const SMALL: &str = "example.com.";
 /// Refused at once, so that no test reaches the network unless it replaces
 /// this.
 const OFFLINE_RANGES: &str = "https://127.0.0.1:1/ips-v4";
+const OFFLINE_FEEDS: &str = "https://127.0.0.1:1/blocked-any.txt";
 
 /// Free on both UDP and TCP, since a port is used for a DNS socket pair or a
 /// metrics listener. Racy in principle, but the alternative is test-only API
@@ -63,7 +64,7 @@ fn config_toml(
         refresh = "24h"
 
         [blocklist]
-        feeds = ["https://hayahora.futbol/estado/blocked-any.txt"]
+        feeds = ["{OFFLINE_FEEDS}"]
         refresh = "3m"
 
         [pool]
@@ -317,6 +318,16 @@ fn edited(toml_text: &str, from: &str, to: &str) -> String {
 
 /// A forwarder whose Cloudflare ranges come from `ranges`, a TOML array.
 async fn start_with_ranges(ranges: &str) -> RunningForwarder {
+    start_edited(&format!(r#"["{OFFLINE_RANGES}"]"#), ranges).await
+}
+
+/// A forwarder whose blocklist comes from `feeds`, a TOML array.
+async fn start_with_feeds(feeds: &str) -> RunningForwarder {
+    start_edited(&format!(r#"["{OFFLINE_FEEDS}"]"#), feeds).await
+}
+
+/// A forwarder whose default config has `from` replaced with `to`.
+async fn start_edited(from: &str, to: &str) -> RunningForwarder {
     let dns_addr = local(free_port());
     let metrics_addr = local(free_port());
     let config_text = edited(
@@ -326,8 +337,8 @@ async fn start_with_ranges(ranges: &str) -> RunningForwarder {
             "2s",
             metrics_addr,
         ),
-        &format!(r#"["{OFFLINE_RANGES}"]"#),
-        ranges,
+        from,
+        to,
     );
     start_with(&config_text, dns_addr, metrics_addr).await
 }
@@ -525,13 +536,13 @@ async fn closes_idle_tcp_connections() {
 
     let dns_addr = local(free_port());
     let metrics_addr = local(free_port());
-    let config_text = config_toml(
-        &format!(r#"["{dns_addr}"]"#),
-        &servers(&[free_port()]),
-        "2s",
-        metrics_addr,
-    )
-    .replace(
+    let config_text = edited(
+        &config_toml(
+            &format!(r#"["{dns_addr}"]"#),
+            &servers(&[free_port()]),
+            "2s",
+            metrics_addr,
+        ),
         r#"tcp_idle_timeout = "5s""#,
         r#"tcp_idle_timeout = "200ms""#,
     );
@@ -684,6 +695,52 @@ async fn fetches_cloudflare_ranges_on_startup() {
     // Every forwarder in this process records it, so only presence counts.
     let feed = [("feed", "cloudflare")];
     assert!(sample(&scraped, "regate53_feed_entries", &feed).is_some());
+
+    forwarder.stop().await;
+}
+
+/// The refresh runs from startup. The fetch is refused, so it proves the
+/// wiring without reaching the network.
+#[tokio::test]
+async fn fetches_the_blocklist_on_startup() {
+    let feed_url = format!("https://{}/blocked-any.txt", local(free_port()));
+    let forwarder = start_with_feeds(&format!(r#"["{feed_url}"]"#)).await;
+
+    let scraped = scrape_until(&forwarder, |scraped| {
+        let labels = [("url", feed_url.as_str()), ("outcome", "error")];
+        sample(scraped, "regate53_http_fetches_total", &labels).is_some()
+    })
+    .await;
+
+    // Every forwarder in this process records it, so only presence counts.
+    let feed = [("feed", "blocklist")];
+    assert!(sample(&scraped, "regate53_feed_entries", &feed).is_some());
+
+    forwarder.stop().await;
+}
+
+/// The feed lists nothing while no block is active, so only its last
+/// success is checked, not its entries.
+#[tokio::test]
+#[ignore = "needs network"]
+async fn fetches_the_published_blocklist() {
+    let feed_url = "https://hayahora.futbol/estado/blocked-any.txt";
+    let forwarder = start_with_feeds(&format!(r#"["{feed_url}"]"#)).await;
+
+    let labels = [("feed", "blocklist"), ("url", feed_url)];
+    let last_success = |scraped: &str| {
+        sample(
+            scraped,
+            "regate53_feed_last_success_timestamp_seconds",
+            &labels,
+        )
+    };
+    let scraped = scrape_within(&forwarder, Duration::from_secs(30), |scraped| {
+        last_success(scraped).is_some()
+    })
+    .await;
+
+    assert!(last_success(&scraped).unwrap() > 0.0);
 
     forwarder.stop().await;
 }

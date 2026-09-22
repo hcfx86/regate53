@@ -19,8 +19,9 @@ const USER_AGENT: &str = concat!("regate53/", env!("GIT_VERSION"));
 /// stall the caller's refresh loop for good.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// HTTPS only: a redirect to plain HTTP fails.
-#[derive(Debug)]
+/// HTTPS only: a redirect to plain HTTP fails. Clones share one connection
+/// pool.
+#[derive(Debug, Clone)]
 pub(crate) struct Client {
     reqwest_client: reqwest::Client,
 }

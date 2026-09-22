@@ -8,6 +8,7 @@ use std::future::Future;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::blocklist::Blocklist;
 use crate::cloudflare::CloudflareRanges;
 use crate::config::Config;
 use crate::error::{Error, ErrorKind};
@@ -49,7 +50,8 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     let metrics_endpoint =
         Endpoint::bind(*config.metrics_endpoint()).map_err(ErrorKind::MetricsEndpoint)?;
     let http_client = http::Client::new().map_err(ErrorKind::Http)?;
-    let cloudflare_ranges = CloudflareRanges::new(config.cloudflare().clone(), http_client);
+    let cloudflare_ranges = CloudflareRanges::new(config.cloudflare().clone(), http_client.clone());
+    let blocklist = Blocklist::new(config.blocklist().clone(), http_client);
     let upstream = Upstream::new(config.upstream().clone());
     let resolver = Resolver::new(config.resolver().clone(), upstream);
     let listeners = server::bind(config.server().clone(), resolver).map_err(ErrorKind::Server)?;
@@ -70,6 +72,15 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         async move {
             cancel_token
                 .run_until_cancelled(cloudflare_ranges.refresh_loop())
+                .await;
+            Ok(())
+        }
+    });
+    tasks.spawn("blocklist refresh".to_owned(), {
+        let cancel_token = cancel_token.clone();
+        async move {
+            cancel_token
+                .run_until_cancelled(blocklist.refresh_loop())
                 .await;
             Ok(())
         }

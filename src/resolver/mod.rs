@@ -28,7 +28,8 @@ pub(crate) struct Settings {
 }
 
 /// The transport a query arrived over, which it is also forwarded over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) enum Transport {
     Udp,
     Tcp,

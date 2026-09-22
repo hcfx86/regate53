@@ -18,15 +18,11 @@ pub(crate) use error::Result;
 
 /// Regate53's configuration, validated when built with [`Config::load`] or
 /// [`str::parse`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Config {
     server: server::Settings,
     upstream: upstream::Settings,
     cloudflare: cloudflare::Settings,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once `blocklist` is built")
-    )]
     blocklist: blocklist::Settings,
     #[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
     pool: pool::Settings,
@@ -70,10 +66,6 @@ impl Config {
         &self.cloudflare
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once `blocklist` is built")
-    )]
     pub(crate) fn blocklist(&self) -> &blocklist::Settings {
         &self.blocklist
     }

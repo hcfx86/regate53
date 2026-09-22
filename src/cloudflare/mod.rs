@@ -99,10 +99,9 @@ impl CloudflareRanges {
         ranges_from(url, &body)
     }
 
-    /// Replaces each feed's ranges in `last_good` with its fetch result, if
-    /// that succeeded, and publishes them all merged, so one failing feed
-    /// never holds back the others' updates. `last_good` and `fetched` hold
-    /// one entry per feed, in the order of `self.feeds`.
+    /// One failing feed never holds back the others' updates: each keeps its
+    /// last good ranges and the published snapshot merges them. `last_good`
+    /// and `fetched` hold one entry per feed, in the order of `self.feeds`.
     fn publish(&self, last_good: &mut [Option<Vec<IpNet>>], fetched: Vec<Result<Vec<IpNet>>>) {
         debug_assert_eq!(last_good.len(), self.feeds.len());
         debug_assert_eq!(fetched.len(), self.feeds.len());
