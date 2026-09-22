@@ -23,6 +23,10 @@ use tokio::time::{sleep, timeout};
 const LARGE: &str = "large.example.";
 const SMALL: &str = "example.com.";
 
+/// Refused at once, so that no test reaches the network unless it replaces
+/// this.
+const OFFLINE_RANGES: &str = "https://127.0.0.1:1/ips-v4";
+
 /// Free on both UDP and TCP, since a port is used for a DNS socket pair or a
 /// metrics listener. Racy in principle, but the alternative is test-only API
 /// on `run`.
@@ -55,7 +59,7 @@ fn config_toml(
         timeout = "{upstream_timeout}"
 
         [cloudflare]
-        ranges = ["https://www.cloudflare.com/ips-v4"]
+        ranges = ["{OFFLINE_RANGES}"]
         refresh = "24h"
 
         [blocklist]
@@ -279,8 +283,18 @@ async fn scrape(forwarder: &RunningForwarder) -> String {
 }
 
 /// Replies are recorded just after they're sent, so a scrape can race them.
+/// The wait is generous because it costs nothing once the series appears.
 async fn scrape_until(forwarder: &RunningForwarder, is_ready: impl Fn(&str) -> bool) -> String {
-    for _ in 0..50 {
+    scrape_within(forwarder, Duration::from_secs(3), is_ready).await
+}
+
+async fn scrape_within(
+    forwarder: &RunningForwarder,
+    wait: Duration,
+    is_ready: impl Fn(&str) -> bool,
+) -> String {
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
         let scraped = scrape(forwarder).await;
         if is_ready(&scraped) {
             return scraped;
@@ -288,6 +302,34 @@ async fn scrape_until(forwarder: &RunningForwarder, is_ready: impl Fn(&str) -> b
         sleep(Duration::from_millis(20)).await;
     }
     panic!("the expected metrics never appeared");
+}
+
+/// `from` must occur exactly once, so an edit that stops matching fails here
+/// rather than silently leaving the config as it was.
+fn edited(toml_text: &str, from: &str, to: &str) -> String {
+    assert_eq!(
+        toml_text.matches(from).count(),
+        1,
+        "`{from}` must occur once"
+    );
+    toml_text.replace(from, to)
+}
+
+/// A forwarder whose Cloudflare ranges come from `ranges`, a TOML array.
+async fn start_with_ranges(ranges: &str) -> RunningForwarder {
+    let dns_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config_text = edited(
+        &config_toml(
+            &format!(r#"["{dns_addr}"]"#),
+            &servers(&[free_port()]),
+            "2s",
+            metrics_addr,
+        ),
+        &format!(r#"["{OFFLINE_RANGES}"]"#),
+        ranges,
+    );
+    start_with(&config_text, dns_addr, metrics_addr).await
 }
 
 /// The value of the `name` series carrying all of `labels`, if scraped.
@@ -621,6 +663,58 @@ async fn records_replies_and_exhausted_upstreams() {
 
     for (name, labels) in expected {
         assert!(sample(&scraped, name, labels).is_some(), "{name}");
+    }
+
+    forwarder.stop().await;
+}
+
+/// The refresh runs from startup. The fetch is refused, so it proves the
+/// wiring without reaching the network.
+#[tokio::test]
+async fn fetches_cloudflare_ranges_on_startup() {
+    let ranges_url = format!("https://{}/ips-v4", local(free_port()));
+    let forwarder = start_with_ranges(&format!(r#"["{ranges_url}"]"#)).await;
+
+    let scraped = scrape_until(&forwarder, |scraped| {
+        let labels = [("url", ranges_url.as_str()), ("outcome", "error")];
+        sample(scraped, "regate53_http_fetches_total", &labels).is_some()
+    })
+    .await;
+
+    // Every forwarder in this process records it, so only presence counts.
+    let feed = [("feed", "cloudflare")];
+    assert!(sample(&scraped, "regate53_feed_entries", &feed).is_some());
+
+    forwarder.stop().await;
+}
+
+#[tokio::test]
+#[ignore = "needs network"]
+async fn fetches_the_published_cloudflare_ranges() {
+    let ranges_urls = [
+        "https://www.cloudflare.com/ips-v4",
+        "https://www.cloudflare.com/ips-v6",
+    ];
+    let forwarder =
+        start_with_ranges(&format!(r#"["{}", "{}"]"#, ranges_urls[0], ranges_urls[1])).await;
+
+    let last_success = |scraped: &str, url: &str| {
+        let labels = [("feed", "cloudflare"), ("url", url)];
+        sample(
+            scraped,
+            "regate53_feed_last_success_timestamp_seconds",
+            &labels,
+        )
+    };
+    let scraped = scrape_within(&forwarder, Duration::from_secs(30), |scraped| {
+        ranges_urls
+            .iter()
+            .all(|url| last_success(scraped, url).is_some())
+    })
+    .await;
+
+    for url in ranges_urls {
+        assert!(last_success(&scraped, url).unwrap() > 0.0, "{url}");
     }
 
     forwarder.stop().await;

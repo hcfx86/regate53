@@ -22,10 +22,6 @@ pub(crate) use error::Result;
 pub struct Config {
     server: server::Settings,
     upstream: upstream::Settings,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once `cloudflare` is built")
-    )]
     cloudflare: cloudflare::Settings,
     #[cfg_attr(
         not(test),
@@ -70,10 +66,6 @@ impl Config {
         &self.upstream
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once `cloudflare` is built")
-    )]
     pub(crate) fn cloudflare(&self) -> &cloudflare::Settings {
         &self.cloudflare
     }

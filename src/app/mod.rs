@@ -8,8 +8,10 @@ use std::future::Future;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::cloudflare::CloudflareRanges;
 use crate::config::Config;
 use crate::error::{Error, ErrorKind};
+use crate::http;
 use crate::metrics_endpoint::Endpoint;
 use crate::resolver::Resolver;
 use crate::server;
@@ -39,13 +41,15 @@ pub fn install_tracing(config: &Config) -> Result<Option<TraceExport>, Error> {
 ///
 /// # Errors
 ///
-/// Fails if the metrics recorder can't be installed, if a DNS or metrics
-/// listener can't be bound, or if a task exits or panics while the server
-/// is meant to be running.
+/// Fails if the metrics recorder can't be installed, if the HTTP client for
+/// feeds can't be built, if a DNS or metrics listener can't be bound, or if
+/// a task exits or panics while the server is meant to be running.
 pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(), Error> {
     // First, so the recorder is installed before any module records.
     let metrics_endpoint =
         Endpoint::bind(*config.metrics_endpoint()).map_err(ErrorKind::MetricsEndpoint)?;
+    let http_client = http::Client::new().map_err(ErrorKind::Http)?;
+    let cloudflare_ranges = CloudflareRanges::new(config.cloudflare().clone(), http_client);
     let upstream = Upstream::new(config.upstream().clone());
     let resolver = Resolver::new(config.resolver().clone(), upstream);
     let listeners = server::bind(config.server().clone(), resolver).map_err(ErrorKind::Server)?;
@@ -59,6 +63,15 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
                 .serve(cancel_token)
                 .await
                 .map_err(|source| ErrorKind::MetricsEndpoint(source).into())
+        }
+    });
+    tasks.spawn("cloudflare refresh".to_owned(), {
+        let cancel_token = cancel_token.clone();
+        async move {
+            cancel_token
+                .run_until_cancelled(cloudflare_ranges.refresh_loop())
+                .await;
+            Ok(())
         }
     });
     for listener in listeners {

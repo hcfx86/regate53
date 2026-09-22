@@ -7,7 +7,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use tracing::debug;
+use tracing::{Instrument, debug, info_span};
 
 pub(crate) use error::{HttpError, Result};
 
@@ -21,18 +21,10 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// HTTPS only: a redirect to plain HTTP fails.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read once `cloudflare` is built")
-)]
 pub(crate) struct Client {
     reqwest_client: reqwest::Client,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read once `cloudflare` is built")
-)]
 impl Client {
     /// # Errors
     ///
@@ -61,14 +53,21 @@ impl Client {
     /// Fails if the request fails or times out, or the status isn't a
     /// success.
     pub(crate) async fn fetch_text(&self, url: &Url) -> Result<String> {
-        debug!(%url, "fetching");
+        self.fetch_recorded(url)
+            .instrument(info_span!("fetch", %url))
+            .await
+    }
+
+    async fn fetch_recorded(&self, url: &Url) -> Result<String> {
+        // The URL is already on the fetch span.
+        debug!("fetching");
         let started = Instant::now();
         let fetch_result = self.fetch(url).await;
         let elapsed = started.elapsed();
         metrics::fetch(url, &fetch_result, elapsed);
 
         let body = fetch_result?;
-        debug!(%url, bytes = body.len(), ?elapsed, "fetched");
+        debug!(bytes = body.len(), ?elapsed, "fetched");
         Ok(body)
     }
 

@@ -1,11 +1,12 @@
-//! Exports DNS query traces to an OpenTelemetry collector over OTLP/HTTP.
+//! Exports traces to an OpenTelemetry collector over OTLP/HTTP.
 
 mod error;
+mod sampler;
 
 use opentelemetry::global;
 use opentelemetry_otlp::{Protocol, SpanExporter, WithExportConfig};
 use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing::warn;
 
 use crate::error::ErrorChain;
@@ -84,7 +85,7 @@ pub(crate) fn install(settings: Option<Settings>) -> Result<Option<TraceExport>>
     let resource = Resource::builder().with_service_name(SERVICE_NAME).build();
     let tracer_provider = SdkTracerProvider::builder()
         .with_resource(resource)
-        .with_sampler(Sampler::TraceIdRatioBased(sample_ratio))
+        .with_sampler(sampler::prioritized(sample_ratio))
         .with_batch_exporter(exporter)
         .build();
 
