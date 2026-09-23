@@ -22,7 +22,7 @@ pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
         upstream: upstream_settings(config_file.upstream)?,
         cloudflare: cloudflare_settings(config_file.cloudflare)?,
         blocklist: blocklist_settings(config_file.blocklist)?,
-        pool: pool_settings(&config_file.pool)?,
+        pool: pool_settings(config_file.pool)?,
         resolver: resolver_settings(config_file.resolver)?,
         metrics_endpoint: metrics_endpoint_settings(config_file.metrics),
         telemetry: telemetry_settings(config_file.opentelemetry)?,
@@ -58,12 +58,11 @@ fn blocklist_settings(section: BlocklistSection) -> Result<blocklist::Settings> 
     })
 }
 
-/// By reference, since parsing `probe_host` borrows it rather than taking it.
-fn pool_settings(section: &PoolSection) -> Result<pool::Settings> {
+fn pool_settings(section: PoolSection) -> Result<pool::Settings> {
     Ok(pool::Settings {
         size: non_zero_usize("pool.size", section.size)?,
         refresh: non_zero_duration("pool.refresh", section.refresh)?,
-        probe_host: probe_host("pool.probe_host", &section.probe_host)?,
+        probe_hosts: probe_hosts("pool.probe_hosts", section.probe_hosts)?,
         probe_timeout: non_zero_duration("pool.probe_timeout", section.probe_timeout)?,
     })
 }
@@ -105,6 +104,14 @@ fn non_empty<T>(field: &str, values: Vec<T>) -> Result<Vec<T>> {
         return Err(invalid(field, "must not be empty"));
     }
     Ok(values)
+}
+
+fn probe_hosts(field: &str, values: Vec<String>) -> Result<Vec<ProbeHost>> {
+    non_empty(field, values)?
+        .iter()
+        .enumerate()
+        .map(|(index, value)| probe_host(&format!("{field}[{index}]"), value))
+        .collect()
 }
 
 /// Trimmed first, since padding is a typo rather than a bad name.
@@ -218,6 +225,11 @@ mod tests {
                 "feeds = []",
                 "blocklist.feeds",
             ),
+            (
+                r#"probe_hosts = ["hono.dev", "esm.sh"]"#,
+                "probe_hosts = []",
+                "pool.probe_hosts",
+            ),
         ] {
             assert_eq!(
                 rejection(&edited(FIXTURE, from, to)),
@@ -279,43 +291,49 @@ mod tests {
     /// Padding would otherwise reach `pool` and fail every TLS probe with an
     /// error that looks nothing like a config typo.
     #[test]
-    fn trims_probe_host() {
+    fn trims_probe_hosts() {
         let toml_text = edited(
             FIXTURE,
-            r#"probe_host = "cloudflare.com""#,
-            r#"probe_host = "  cloudflare.com  ""#,
+            r#"probe_hosts = ["hono.dev", "esm.sh"]"#,
+            r#"probe_hosts = ["hono.dev", "  esm.sh  "]"#,
         );
 
         let config: Config = toml_text.parse().unwrap();
 
-        assert_eq!(config.pool().probe_host.to_string(), "cloudflare.com");
+        let probe_hosts: Vec<String> = config
+            .pool()
+            .probe_hosts
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(probe_hosts, ["hono.dev", "esm.sh"]);
     }
 
     #[test]
-    fn rejects_probe_host_that_isnt_a_bare_name() {
+    fn rejects_probe_host_that_isnt_a_bare_name_by_index() {
         let toml_text = edited(
             FIXTURE,
-            r#"probe_host = "cloudflare.com""#,
-            r#"probe_host = "cloudflare.com:443""#,
+            r#"probe_hosts = ["hono.dev", "esm.sh"]"#,
+            r#"probe_hosts = ["hono.dev", "esm.sh:443"]"#,
         );
         match toml_text.parse::<Config>() {
             Err(ConfigError(ErrorKind::Unparseable { field, .. })) => {
-                assert_eq!(field, "pool.probe_host");
+                assert_eq!(field, "pool.probe_hosts[1]");
             }
             other => panic!("expected an invalid host name, got {other:?}"),
         }
     }
 
     #[test]
-    fn rejects_empty_probe_host() {
+    fn rejects_blank_probe_host_by_index() {
         let toml_text = edited(
             FIXTURE,
-            r#"probe_host = "cloudflare.com""#,
-            r#"probe_host = " ""#,
+            r#"probe_hosts = ["hono.dev", "esm.sh"]"#,
+            r#"probe_hosts = ["hono.dev", " "]"#,
         );
         assert_eq!(
             rejection(&toml_text),
-            ("pool.probe_host".to_owned(), "must not be empty")
+            ("pool.probe_hosts[1]".to_owned(), "must not be empty")
         );
     }
 

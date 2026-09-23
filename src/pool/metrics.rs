@@ -4,7 +4,7 @@ use metrics::{
     Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
 
-use super::Evictions;
+use super::{Evictions, ProbeOutcome};
 
 const POOL_ADDRESSES: &str = "regate53_pool_addresses";
 const POOL_PROBES: &str = "regate53_pool_probes_total";
@@ -24,7 +24,7 @@ pub(super) fn describe() {
     describe_counter!(
         POOL_PROBES,
         Unit::Count,
-        "Reachability probes of edge addresses, by family and outcome."
+        "Probes of edge addresses, by family and outcome."
     );
     describe_histogram!(
         POOL_PROBE_DURATION,
@@ -46,11 +46,11 @@ pub(super) fn addresses(family: &'static str, address_count: usize) {
     gauge!(POOL_ADDRESSES, "family" => family).set(address_count as f64);
 }
 
-pub(super) fn probe(family: &'static str, reachable: bool, elapsed: Duration) {
-    let outcome = if reachable {
-        "reachable"
-    } else {
-        "unreachable"
+pub(super) fn probe(family: &'static str, outcome: ProbeOutcome, elapsed: Duration) {
+    let outcome = match outcome {
+        ProbeOutcome::Reachable => "reachable",
+        ProbeOutcome::Unreachable => "unreachable",
+        ProbeOutcome::Restricted => "restricted",
     };
     counter!(POOL_PROBES, "family" => family, "outcome" => outcome).increment(1);
     histogram!(POOL_PROBE_DURATION, "family" => family).record(elapsed);
@@ -60,6 +60,7 @@ pub(super) fn evicted(family: &'static str, evictions: &Evictions) {
     for (cause, count) in [
         ("blocked", evictions.blocked),
         ("unreachable", evictions.unreachable),
+        ("restricted", evictions.restricted),
     ] {
         counter!(POOL_EVICTIONS, "family" => family, "cause" => cause).increment(count as u64);
     }

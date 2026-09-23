@@ -128,7 +128,7 @@ refresh = "3m"
 [pool]
 size = 8
 refresh = "5m"
-probe_host = "cloudflare.com"
+probe_hosts = ["hono.dev", "esm.sh"]
 probe_timeout = "3s"
 
 [resolver]
@@ -209,7 +209,7 @@ listen = "127.0.0.1:30154"
             &pool::Settings {
                 size: NonZeroUsize::new(8).unwrap(),
                 refresh: Duration::from_mins(5),
-                probe_host: "cloudflare.com".parse().unwrap(),
+                probe_hosts: vec!["hono.dev".parse().unwrap(), "esm.sh".parse().unwrap()],
                 probe_timeout: Duration::from_secs(3),
             }
         );

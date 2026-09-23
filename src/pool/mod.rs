@@ -1,4 +1,5 @@
-//! Pool of Cloudflare edge IPs verified to be unblocked and reachable.
+//! Pool of Cloudflare edge IPs verified to be unblocked, reachable and
+//! unrestricted.
 
 mod metrics;
 
@@ -18,7 +19,7 @@ use tracing::{Instrument, Span, debug, info, info_span, warn};
 use crate::blocklist::Blocklist;
 use crate::cloudflare::CloudflareRanges;
 use crate::error::ErrorChain;
-use crate::http::{self, ProbeHost};
+use crate::http::{self, HttpError, ProbeHost};
 
 const HTTPS_PORT: u16 = 443;
 
@@ -29,10 +30,8 @@ const MAX_REFILL_BATCHES: usize = 4;
 /// Candidates sampled per missing address, since some won't answer.
 const CANDIDATES_PER_MISSING: usize = 4;
 
-/// Probes running at once, however large a batch `pool.size` asks for. Each
-/// builds its own HTTPS client and reads the system CA store, so an
-/// unbounded batch would stall the runtime thread it starts on and open
-/// every connection at once.
+/// Probes at once: each builds its own HTTPS client and reads the system CA
+/// store, so an uncapped batch would stall the runtime thread it starts on.
 const MAX_CONCURRENT_PROBES: usize = 32;
 
 /// How soon to try again while Cloudflare's ranges haven't arrived, which at
@@ -47,24 +46,26 @@ pub(crate) struct Settings {
     /// How long to wait after a round before re-probing the pool and
     /// refilling it. Never zero.
     pub(crate) refresh: Duration,
-    /// Cloudflare-hosted name used as TLS SNI when probing.
-    pub(crate) probe_host: ProbeHost,
-    /// How long a single probe may take. Never zero.
+    /// Restricted zones every edge IP must serve, asked in order. Never
+    /// empty.
+    pub(crate) probe_hosts: Vec<ProbeHost>,
+    /// How long each probe host's request may take. Never zero.
     pub(crate) probe_timeout: Duration,
 }
 
 /// Empty until Cloudflare's ranges arrive and a probe succeeds, and a
-/// family stays empty on a host that can't reach it.
-#[derive(Debug)]
+/// family stays empty on a host that can't reach it. Clones share the
+/// members and the pick rotation.
+#[derive(Debug, Clone)]
 pub(crate) struct EdgePool {
     size: NonZeroUsize,
     refresh: Duration,
-    probe_host: ProbeHost,
+    probe_hosts: Vec<ProbeHost>,
     probe_timeout: Duration,
     cloudflare_ranges: CloudflareRanges,
     blocklist: Blocklist,
-    v4: Family<Ipv4Addr>,
-    v6: Family<Ipv6Addr>,
+    v4: Arc<Family<Ipv4Addr>>,
+    v6: Arc<Family<Ipv6Addr>>,
 }
 
 /// One address family's members, each distinct.
@@ -80,6 +81,66 @@ struct Family<A> {
 struct Evictions {
     blocked: usize,
     unreachable: usize,
+    restricted: usize,
+}
+
+impl Evictions {
+    /// `probed_members` must be a round's re-probe of its own members: a
+    /// candidate that fails a probe was never a member, so it is no eviction.
+    fn of_round<A>(blocked: usize, probed_members: &Probed<A>) -> Self {
+        Self {
+            blocked,
+            unreachable: probed_members.unreachable,
+            restricted: probed_members.restricted,
+        }
+    }
+}
+
+/// How an edge address answered a probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeOutcome {
+    Reachable,
+    /// No response, or none for some probe host.
+    Unreachable,
+    /// Reachable, but it refuses a probe host with Cloudflare's error 1034.
+    Restricted,
+}
+
+impl ProbeOutcome {
+    fn of(probe_result: &http::Result<()>) -> Self {
+        match probe_result {
+            Ok(()) => Self::Reachable,
+            Err(HttpError::EdgeRestricted { .. }) => Self::Restricted,
+            Err(_) => Self::Unreachable,
+        }
+    }
+}
+
+/// A batch's reachable addresses, in the order probed, and how many failed
+/// each way.
+#[derive(Debug)]
+struct Probed<A> {
+    reachable: Vec<A>,
+    unreachable: usize,
+    restricted: usize,
+}
+
+impl<A> FromIterator<(A, ProbeOutcome)> for Probed<A> {
+    fn from_iter<I: IntoIterator<Item = (A, ProbeOutcome)>>(outcomes: I) -> Self {
+        let mut probed = Self {
+            reachable: Vec::new(),
+            unreachable: 0,
+            restricted: 0,
+        };
+        for (addr, outcome) in outcomes {
+            match outcome {
+                ProbeOutcome::Reachable => probed.reachable.push(addr),
+                ProbeOutcome::Unreachable => probed.unreachable += 1,
+                ProbeOutcome::Restricted => probed.restricted += 1,
+            }
+        }
+        probed
+    }
 }
 
 impl EdgePool {
@@ -94,25 +155,23 @@ impl EdgePool {
         Self {
             size: settings.size,
             refresh: settings.refresh,
-            probe_host: settings.probe_host,
+            probe_hosts: settings.probe_hosts,
             probe_timeout: settings.probe_timeout,
             cloudflare_ranges,
             blocklist,
-            v4: Family::new(metrics::IPV4),
-            v6: Family::new(metrics::IPV6),
+            v4: Arc::new(Family::new(metrics::IPV4)),
+            v6: Arc::new(Family::new(metrics::IPV6)),
         }
     }
 
     /// Up to `count` distinct IPv4 members, starting further along the pool
     /// on each call to spread queries across it. Skips members the blocklist
     /// lists now, so a new block applies before the next round evicts them.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once `policy` is built"))]
     pub(crate) fn pick_v4(&self, count: usize) -> Vec<Ipv4Addr> {
         self.v4.pick(count, |addr| self.blocklist.contains(addr))
     }
 
     /// As `pick_v4`, among the IPv6 members.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once `policy` is built"))]
     pub(crate) fn pick_v6(&self, count: usize) -> Vec<Ipv6Addr> {
         self.v6.pick(count, |addr| self.blocklist.contains(addr))
     }
@@ -141,20 +200,19 @@ impl EdgePool {
         );
     }
 
-    /// Evicts members now blocked or unreachable, then refills from `sample`.
+    /// Evicts members now blocked, unreachable or restricted, then refills
+    /// from `sample`.
     async fn maintain_pool_family<A>(&self, family: &Family<A>, sample: impl Fn(usize) -> Vec<A>)
     where
         A: Copy + Eq + Hash + Into<IpAddr>,
     {
         let (to_probe, blocked) =
             triage(&family.members.load(), |addr| self.blocklist.contains(addr));
-        let mut members = self.reachable(family, &to_probe).await;
-        let evictions = Evictions {
-            blocked,
-            unreachable: to_probe.len() - members.len(),
-        };
+        let probed = self.probe_batch(family.label, &to_probe).await;
+        let evictions = Evictions::of_round(blocked, &probed);
+        let mut members = probed.reachable;
 
-        self.refill(family, &mut members, sample).await;
+        self.refill(family.label, &mut members, sample).await;
         self.publish(family, members, &evictions);
     }
 
@@ -163,7 +221,7 @@ impl EdgePool {
     /// as soon as a family with no ranges samples nothing.
     async fn refill<A>(
         &self,
-        family: &Family<A>,
+        family_label: &'static str,
         members: &mut Vec<A>,
         sample: impl Fn(usize) -> Vec<A>,
     ) where
@@ -180,40 +238,44 @@ impl EdgePool {
             }
             let candidates =
                 fresh_candidates(sampled, members, |addr| self.blocklist.contains(addr));
-            let reachable = self.reachable(family, &candidates).await;
-            members.extend(reachable.into_iter().take(missing));
+            let probed = self.probe_batch(family_label, &candidates).await;
+            members.extend(probed.reachable.into_iter().take(missing));
         }
     }
 
-    /// Those of `addrs` that answer a probe, in their order. They run
-    /// `MAX_CONCURRENT_PROBES` at a time, so a batch costs about one
-    /// `probe_timeout` per wave.
-    async fn reachable<A>(&self, family: &Family<A>, addrs: &[A]) -> Vec<A>
+    /// Probes `addrs` `MAX_CONCURRENT_PROBES` at a time, so a batch costs
+    /// about one `probe_timeout` per wave.
+    async fn probe_batch<A>(&self, family_label: &'static str, addrs: &[A]) -> Probed<A>
     where
         A: Copy + Into<IpAddr>,
     {
-        let probed: Vec<Option<A>> = stream::iter(addrs.iter().copied())
-            .map(|addr| async move { self.probe(family.label, addr.into()).await.then_some(addr) })
+        let outcomes: Vec<(A, ProbeOutcome)> = stream::iter(addrs.iter().copied())
+            .map(|addr| async move { (addr, self.probe(family_label, addr.into()).await) })
             .buffered(MAX_CONCURRENT_PROBES)
             .collect()
             .await;
-        probed.into_iter().flatten().collect()
+        outcomes.into_iter().collect()
     }
 
-    async fn probe(&self, family_label: &'static str, addr: IpAddr) -> bool {
+    async fn probe(&self, family_label: &'static str, addr: IpAddr) -> ProbeOutcome {
         let started = Instant::now();
         let probe_result = http::probe_tls(
-            &self.probe_host,
+            &self.probe_hosts,
             SocketAddr::new(addr, HTTPS_PORT),
             self.probe_timeout,
         )
         .await;
-        metrics::probe(family_label, probe_result.is_ok(), started.elapsed());
+        let outcome = ProbeOutcome::of(&probe_result);
+        metrics::probe(family_label, outcome, started.elapsed());
         if let Err(err) = &probe_result {
-            // Expected of many candidates, so not a warning.
-            debug!(error = %ErrorChain(err), "edge address unreachable");
+            // Expected of many candidates, so not warnings.
+            if outcome == ProbeOutcome::Restricted {
+                debug!(error = %ErrorChain(err), "edge address restricted");
+            } else {
+                debug!(error = %ErrorChain(err), "edge address unreachable");
+            }
         }
-        probe_result.is_ok()
+        outcome
     }
 
     /// Swaps in `members` whole, so readers never see a round half done.
@@ -224,6 +286,7 @@ impl EdgePool {
             of = self.size.get(),
             blocked = evictions.blocked,
             unreachable = evictions.unreachable,
+            restricted = evictions.restricted,
             "maintained edge pool"
         );
         match (was_empty, members.is_empty()) {
@@ -349,7 +412,7 @@ mod tests {
         let settings = Settings {
             size: NonZeroUsize::new(size).unwrap(),
             refresh: Duration::from_mins(5),
-            probe_host: "cloudflare.com".parse().unwrap(),
+            probe_hosts: vec!["cloudflare.com".parse().unwrap()],
             probe_timeout,
         };
         EdgePool::new(settings, cloudflare_ranges, blocklist)
@@ -462,6 +525,19 @@ mod tests {
         assert!(edge_pool.pick_v6(2).is_empty());
     }
 
+    /// `policy` picks through one clone while the maintenance task publishes
+    /// through another.
+    #[test]
+    fn clones_share_members_and_rotation() {
+        let edge_pool = edge_pool(2);
+        let clone = edge_pool.clone();
+        let members = ["104.16.0.1", "104.16.0.2"].map(v4);
+        edge_pool.v4.members.store(Arc::new(members.to_vec()));
+
+        assert_eq!(clone.pick_v4(1), [members[0]]);
+        assert_eq!(edge_pool.pick_v4(1), [members[1]]);
+    }
+
     #[test]
     fn publishing_records_the_family_and_its_evictions() {
         let edge_pool = edge_pool(8);
@@ -469,6 +545,7 @@ mod tests {
         let evictions = Evictions {
             blocked: 1,
             unreachable: 3,
+            restricted: 2,
         };
 
         let recorded = recorded(|| edge_pool.publish(&edge_pool.v4, members.clone(), &evictions));
@@ -488,6 +565,95 @@ mod tests {
         };
         assert_eq!(evicted("blocked"), Some(1.0));
         assert_eq!(evicted("unreachable"), Some(3.0));
+        assert_eq!(evicted("restricted"), Some(2.0));
+    }
+
+    /// No offline edge can answer with error 1034, so the variant alone
+    /// stands in for one.
+    #[test]
+    fn a_probe_result_is_classified_by_its_error() {
+        let restricted = Err(HttpError::EdgeRestricted {
+            addr: "173.245.58.73:443".parse().unwrap(),
+            host: "hono.dev".to_owned(),
+        });
+        let failed = Err(HttpError::Status {
+            url: "https://hono.dev/".parse().unwrap(),
+            status: 500,
+        });
+
+        assert_eq!(ProbeOutcome::of(&Ok(())), ProbeOutcome::Reachable);
+        assert_eq!(ProbeOutcome::of(&restricted), ProbeOutcome::Restricted);
+        assert_eq!(ProbeOutcome::of(&failed), ProbeOutcome::Unreachable);
+    }
+
+    #[test]
+    fn a_batch_keeps_reachable_addresses_in_order_and_counts_the_rest() {
+        let addrs = [
+            "104.16.0.1",
+            "104.16.0.2",
+            "104.16.0.3",
+            "104.16.0.4",
+            "104.16.0.5",
+        ]
+        .map(v4);
+        let outcomes = [
+            ProbeOutcome::Reachable,
+            ProbeOutcome::Restricted,
+            ProbeOutcome::Unreachable,
+            ProbeOutcome::Reachable,
+            ProbeOutcome::Restricted,
+        ];
+
+        let probed: Probed<Ipv4Addr> = addrs.into_iter().zip(outcomes).collect();
+
+        assert_eq!(probed.reachable, [addrs[0], addrs[3]]);
+        assert_eq!(probed.unreachable, 1);
+        assert_eq!(probed.restricted, 2);
+    }
+
+    #[test]
+    fn a_round_evicts_each_failed_member_under_its_cause() {
+        let probed_members: Probed<Ipv4Addr> = Probed {
+            reachable: vec![v4("104.16.0.1")],
+            unreachable: 2,
+            restricted: 3,
+        };
+
+        let evictions = Evictions::of_round(1, &probed_members);
+
+        assert_eq!(
+            (
+                evictions.blocked,
+                evictions.unreachable,
+                evictions.restricted
+            ),
+            (1, 2, 3)
+        );
+    }
+
+    #[test]
+    fn each_probe_outcome_is_counted_under_its_label() {
+        let recorded = recorded(|| {
+            for outcome in [
+                ProbeOutcome::Reachable,
+                ProbeOutcome::Unreachable,
+                ProbeOutcome::Restricted,
+                ProbeOutcome::Restricted,
+            ] {
+                metrics::probe(metrics::IPV6, outcome, Duration::from_millis(10));
+            }
+        });
+
+        let probes = |outcome| {
+            value(
+                &recorded,
+                "regate53_pool_probes_total",
+                &[("family", "ipv6"), ("outcome", outcome)],
+            )
+        };
+        assert_eq!(probes("reachable"), Some(1.0));
+        assert_eq!(probes("unreachable"), Some(1.0));
+        assert_eq!(probes("restricted"), Some(2.0));
     }
 
     fn runtime() -> tokio::runtime::Runtime {
@@ -507,7 +673,7 @@ mod tests {
             .collect();
 
         let recorded = recorded(|| {
-            runtime().block_on(edge_pool.reachable(&edge_pool.v4, &addrs));
+            runtime().block_on(edge_pool.probe_batch(metrics::IPV4, &addrs));
         });
 
         assert_eq!(

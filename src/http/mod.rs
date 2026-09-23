@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-use reqwest::redirect;
+use reqwest::{StatusCode, redirect};
 use tracing::{Instrument, debug, debug_span, info_span};
 
 pub(crate) use error::{HttpError, Result};
@@ -99,25 +99,44 @@ impl Client {
     }
 }
 
-/// Whether an HTTPS request for `host`, sent to `addr` whatever `host`
-/// resolves to, gets a response. Any status counts: a response proves the
-/// address is reachable and routes by SNI.
+/// The start of Cloudflare's "Edge IP Restricted" body: the edge address
+/// refuses to serve the requested zone, though it serves others.
+const EDGE_RESTRICTED_BODY: &[u8] = b"error code: 1034";
+
+/// Enough of a 403's body to hold `EDGE_RESTRICTED_BODY`, without
+/// downloading a whole error page.
+const RESTRICTED_BODY_PREFIX_LIMIT: usize = 64;
+
+/// Whether `addr` serves every one of `hosts`: an HTTPS request for each,
+/// sent to `addr` whatever it resolves to, gets a response other than
+/// Cloudflare's error 1034. Any other status counts, since a response proves
+/// the address is reachable and routes by SNI. An empty `hosts` passes.
 ///
-/// Builds a client per call, since reqwest pins a name to an address only
-/// client-wide, and a shared one would reuse its connections to the last
-/// address. Each build reloads the system CA certificates, about 2.5ms.
+/// Hosts are asked in order and stop at the first failure, so an unreachable
+/// address costs one `timeout` rather than one per host. Each call builds its
+/// own client, since reqwest pins a name to an address client-wide and a
+/// shared one would reuse its connection to the last address.
 ///
 /// # Errors
 ///
-/// Fails if TLS can't be set up, or no response arrives within `timeout`.
-pub(crate) async fn probe_tls(host: &ProbeHost, addr: SocketAddr, timeout: Duration) -> Result<()> {
-    probe(host, addr, timeout)
+/// Fails if TLS can't be set up, if a host gets no response within
+/// `timeout`, or with `EdgeRestricted` if a host gets error 1034.
+pub(crate) async fn probe_tls(
+    hosts: &[ProbeHost],
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<()> {
+    probe(hosts, addr, timeout)
         .instrument(debug_span!("probe_edge_address", %addr))
         .await
 }
 
-async fn probe(host: &ProbeHost, addr: SocketAddr, timeout: Duration) -> Result<()> {
-    let probe_client = reqwest::Client::builder()
+async fn probe(hosts: &[ProbeHost], addr: SocketAddr, timeout: Duration) -> Result<()> {
+    let probe_client = hosts
+        .iter()
+        .fold(reqwest::Client::builder(), |builder, host| {
+            builder.resolve(&host.name, addr)
+        })
         .user_agent(USER_AGENT)
         .timeout(timeout)
         .https_only(true)
@@ -125,16 +144,59 @@ async fn probe(host: &ProbeHost, addr: SocketAddr, timeout: Duration) -> Result<
         .redirect(redirect::Policy::none())
         // A proxy would answer in the edge's place.
         .no_proxy()
-        .resolve(&host.name, addr)
         .build()
         .map_err(|source| HttpError::Build { source })?;
-    let response = probe_client
-        .head(host.url.clone())
+    for host in hosts {
+        probe_host(&probe_client, host, addr).await?;
+    }
+    Ok(())
+}
+
+async fn probe_host(
+    probe_client: &reqwest::Client,
+    host: &ProbeHost,
+    addr: SocketAddr,
+) -> Result<()> {
+    let probe_error = |source| HttpError::Probe { addr, source };
+    let mut response = probe_client
+        .get(host.url.clone())
         .send()
         .await
-        .map_err(|source| HttpError::Probe { addr, source })?;
-    debug!(status = response.status().as_u16(), "probed");
+        .map_err(probe_error)?;
+    let status = response.status();
+    debug!(%host, status = status.as_u16(), "probed");
+    // Only a 403 can be error 1034, and other bodies are pages nothing reads.
+    if status != StatusCode::FORBIDDEN {
+        return Ok(());
+    }
+    let body_prefix = body_prefix(&mut response, RESTRICTED_BODY_PREFIX_LIMIT)
+        .await
+        .map_err(probe_error)?;
+    if is_edge_restricted(status, &body_prefix) {
+        return Err(HttpError::EdgeRestricted {
+            addr,
+            host: host.to_string(),
+        });
+    }
     Ok(())
+}
+
+/// Up to `limit` bytes from the start of `response`'s body; fewer only if
+/// the body is shorter.
+async fn body_prefix(response: &mut reqwest::Response, limit: usize) -> reqwest::Result<Vec<u8>> {
+    let mut prefix = Vec::with_capacity(limit);
+    while prefix.len() < limit {
+        let Some(chunk) = response.chunk().await? else {
+            break;
+        };
+        prefix.extend_from_slice(&chunk);
+    }
+    prefix.truncate(limit);
+    Ok(prefix)
+}
+
+fn is_edge_restricted(status: StatusCode, body_prefix: &[u8]) -> bool {
+    status == StatusCode::FORBIDDEN && body_prefix.starts_with(EDGE_RESTRICTED_BODY)
 }
 
 /// An absolute URL, wrapping reqwest's so that reqwest stays inside this
@@ -304,6 +366,35 @@ mod tests {
         "cloudflare.com".parse().unwrap()
     }
 
+    /// Restricted zones, found restricted at `RESTRICTED_EDGE`; the config
+    /// example's probe hosts.
+    const RESTRICTED_HOSTS: [&str; 2] = ["hono.dev", "esm.sh"];
+
+    /// A Cloudflare nameserver address: it serves `cloudflare.com` but not
+    /// `RESTRICTED_HOSTS`.
+    const RESTRICTED_EDGE: &str = "173.245.58.73:443";
+
+    #[test]
+    fn error_1034_is_a_403_with_its_body() {
+        for body in [&b"error code: 1034"[..], b"error code: 1034\n"] {
+            assert!(is_edge_restricted(StatusCode::FORBIDDEN, body));
+        }
+    }
+
+    /// Bot protection answers 403 too, and must not empty the pool.
+    #[test]
+    fn other_answers_are_not_error_1034() {
+        for (status, body) in [
+            (StatusCode::FORBIDDEN, &b"error code: 1020"[..]),
+            (StatusCode::FORBIDDEN, b"<!DOCTYPE html>"),
+            (StatusCode::FORBIDDEN, b""),
+            (StatusCode::OK, b"error code: 1034"),
+            (StatusCode::OK, b""),
+        ] {
+            assert!(!is_edge_restricted(status, body), "{status} {body:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_refused_probe_names_its_address() {
         let addr = TcpListener::bind("127.0.0.1:0")
@@ -311,7 +402,7 @@ mod tests {
             .local_addr()
             .unwrap();
 
-        let err = probe_tls(&probe_host(), addr, SHORT_TIMEOUT)
+        let err = probe_tls(&[probe_host()], addr, SHORT_TIMEOUT)
             .await
             .unwrap_err();
 
@@ -327,11 +418,26 @@ mod tests {
         let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = silent_listener.local_addr().unwrap();
 
-        let err = probe_tls(&probe_host(), addr, SHORT_TIMEOUT)
+        let err = probe_tls(&[probe_host()], addr, SHORT_TIMEOUT)
             .await
             .unwrap_err();
 
         assert!(matches!(err, HttpError::Probe { ref source, .. } if source.is_timeout()));
+    }
+
+    /// The kernel completes each connection into the backlog whether or not
+    /// it is accepted, so the backlog counts the hosts that were asked.
+    #[tokio::test]
+    async fn a_failed_host_stops_the_probe() {
+        let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = silent_listener.local_addr().unwrap();
+        let hosts = RESTRICTED_HOSTS.map(|host| host.parse().unwrap());
+
+        probe_tls(&hosts, addr, SHORT_TIMEOUT).await.unwrap_err();
+
+        silent_listener.set_nonblocking(true).unwrap();
+        let connections = std::iter::from_fn(|| silent_listener.accept().ok()).count();
+        assert_eq!(connections, 1);
     }
 
     #[tokio::test]
@@ -343,8 +449,60 @@ mod tests {
             .find(SocketAddr::is_ipv4)
             .unwrap();
 
-        probe_tls(&probe_host(), addr, Duration::from_secs(5))
+        probe_tls(&[probe_host()], addr, Duration::from_secs(5))
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "needs network"]
+    async fn the_restricted_hosts_pass_at_their_own_address() {
+        for host in RESTRICTED_HOSTS {
+            let addr = tokio::net::lookup_host((host, 443))
+                .await
+                .unwrap()
+                .find(SocketAddr::is_ipv4)
+                .unwrap();
+
+            let probed = probe_tls(&[host.parse().unwrap()], addr, Duration::from_secs(5)).await;
+
+            assert!(probed.is_ok(), "{host}: {probed:?}");
+        }
+    }
+
+    /// Fails once a host is no longer restricted there, which makes it
+    /// useless as a probe host.
+    #[tokio::test]
+    #[ignore = "needs network"]
+    async fn the_restricted_hosts_are_restricted_at_a_nameserver_address() {
+        let addr: SocketAddr = RESTRICTED_EDGE.parse().unwrap();
+        for host in RESTRICTED_HOSTS {
+            let err = probe_tls(&[host.parse().unwrap()], addr, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(err, HttpError::EdgeRestricted { addr: probed, host: ref restricted } if probed == addr && restricted == host),
+                "{host}: {err:?}"
+            );
+        }
+    }
+
+    /// `cloudflare.com` passes there, so the restriction shows that the
+    /// probe asked the host after it.
+    #[tokio::test]
+    #[ignore = "needs network"]
+    async fn every_host_must_pass() {
+        let addr: SocketAddr = RESTRICTED_EDGE.parse().unwrap();
+        let hosts = [probe_host(), RESTRICTED_HOSTS[0].parse().unwrap()];
+
+        let err = probe_tls(&hosts, addr, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, HttpError::EdgeRestricted { ref host, .. } if *host == hosts[1].to_string()),
+            "{err:?}"
+        );
     }
 }

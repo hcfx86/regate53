@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::error::{Error, ErrorKind};
 use crate::http;
 use crate::metrics_endpoint::Endpoint;
+use crate::policy::Policy;
 use crate::pool::EdgePool;
 use crate::resolver::Resolver;
 use crate::server;
@@ -58,8 +59,13 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         cloudflare_ranges.clone(),
         blocklist.clone(),
     );
+    let policy = Policy::new(
+        Box::new(cloudflare_ranges.clone()),
+        Box::new(blocklist.clone()),
+        Box::new(edge_pool.clone()),
+    );
     let upstream = Upstream::new(config.upstream().clone());
-    let resolver = Resolver::new(config.resolver().clone(), upstream);
+    let resolver = Resolver::new(config.resolver().clone(), upstream, policy);
     let listeners = server::bind(config.server().clone(), resolver).map_err(ErrorKind::Server)?;
 
     let cancel_token = CancellationToken::new();
@@ -150,7 +156,7 @@ refresh = "3m"
 [pool]
 size = 8
 refresh = "5m"
-probe_host = "cloudflare.com"
+probe_hosts = ["cloudflare.com"]
 probe_timeout = "3s"
 
 [resolver]

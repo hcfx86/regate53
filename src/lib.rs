@@ -7,6 +7,7 @@ mod config;
 mod error;
 mod http;
 mod metrics_endpoint;
+mod policy;
 mod pool;
 mod resolver;
 mod server;

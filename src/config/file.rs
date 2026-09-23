@@ -59,7 +59,7 @@ pub(super) struct PoolSection {
     pub(super) size: usize,
     #[serde(with = "humantime_serde")]
     pub(super) refresh: Duration,
-    pub(super) probe_host: String,
+    pub(super) probe_hosts: Vec<String>,
     #[serde(with = "humantime_serde")]
     pub(super) probe_timeout: Duration,
 }

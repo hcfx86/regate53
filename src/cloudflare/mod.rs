@@ -65,7 +65,6 @@ impl CloudflareRanges {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once `policy` is built"))]
     pub(crate) fn contains(&self, addr: IpAddr) -> bool {
         let ranges = self.ranges.load();
         match addr {

@@ -70,7 +70,7 @@ fn config_toml(
         [pool]
         size = 8
         refresh = "5m"
-        probe_host = "cloudflare.com"
+        probe_hosts = ["cloudflare.com"]
         probe_timeout = "3s"
 
         [resolver]
@@ -164,11 +164,17 @@ fn query(id: u16, name: &str) -> Message {
     message
 }
 
-/// One A record, or many for [`LARGE`].
-fn stub_answer(request: &Message) -> Message {
+/// An empty answer to `request`, as a recursive resolver replies.
+fn answer_to(request: &Message) -> Message {
     let mut response = request.clone();
     response.metadata.message_type = MessageType::Response;
     response.metadata.recursion_available = true;
+    response
+}
+
+/// One A record, or many for [`LARGE`].
+fn stub_answer(request: &Message) -> Message {
+    let mut response = answer_to(request);
 
     let name = response.queries[0].name.clone();
     let record_count = if name == Name::from_ascii(LARGE).unwrap() {
@@ -187,6 +193,17 @@ fn stub_answer(request: &Message) -> Message {
     response
 }
 
+/// One A record inside Cloudflare's published ranges.
+fn cloudflare_answer(request: &Message) -> Message {
+    let mut response = answer_to(request);
+    response.answers.push(Record::from_rdata(
+        response.queries[0].name.clone(),
+        60,
+        RData::A(A(Ipv4Addr::new(104, 16, 0, 1))),
+    ));
+    response
+}
+
 fn spawn_stub_upstream(port: u16) -> JoinHandle<()> {
     spawn_upstream(port, stub_answer)
 }
@@ -194,8 +211,7 @@ fn spawn_stub_upstream(port: u16) -> JoinHandle<()> {
 /// Answers SERVFAIL to everything.
 fn spawn_failing_upstream(port: u16) -> JoinHandle<()> {
     spawn_upstream(port, |request| {
-        let mut response = request.clone();
-        response.metadata.message_type = MessageType::Response;
+        let mut response = answer_to(request);
         response.metadata.response_code = ResponseCode::ServFail;
         response
     })
@@ -729,8 +745,12 @@ async fn maintains_the_edge_pool_on_startup() {
     // Every forwarder in this process records these, so only presence counts.
     let scraped = scrape_until(&forwarder, |scraped| {
         ["ipv4", "ipv6"].iter().all(|family| {
-            let labels = [("family", *family), ("cause", "unreachable")];
-            sample(scraped, "regate53_pool_evictions_total", &labels).is_some()
+            ["blocked", "unreachable", "restricted"]
+                .iter()
+                .all(|cause| {
+                    let labels = [("family", *family), ("cause", *cause)];
+                    sample(scraped, "regate53_pool_evictions_total", &labels).is_some()
+                })
         })
     })
     .await;
@@ -744,6 +764,29 @@ async fn maintains_the_edge_pool_on_startup() {
     }
 
     forwarder.stop().await;
+}
+
+/// Cloudflare's ranges never arrive offline, so the answer is no one's and
+/// passes through.
+#[tokio::test]
+async fn decides_on_answers_holding_addresses() {
+    let upstream_port = free_port();
+    let stub_upstream = spawn_stub_upstream(upstream_port);
+    let forwarder = start(&servers(&[upstream_port]), "2s").await;
+
+    let request = query(1, SMALL);
+    let reply = ask_udp(forwarder.dns_addr, &request, Duration::from_secs(1)).await;
+    assert_eq!(reply.answers, stub_answer(&request).answers);
+
+    // Every forwarder in this process records it, so only presence counts.
+    let labels = [("verdict", "non_cloudflare")];
+    scrape_until(&forwarder, |scraped| {
+        sample(scraped, "regate53_verdicts_total", &labels).is_some()
+    })
+    .await;
+
+    forwarder.stop().await;
+    stub_upstream.abort();
 }
 
 /// The feed lists nothing while no block is active, so only its last
@@ -802,4 +845,50 @@ async fn fetches_the_published_cloudflare_ranges() {
     }
 
     forwarder.stop().await;
+}
+
+/// Real ranges and an offline blocklist, so an answer inside the ranges is
+/// Cloudflare's, unblocked, and passes through.
+#[tokio::test]
+#[ignore = "needs network"]
+async fn passes_an_unblocked_cloudflare_answer_through() {
+    let ranges_url = "https://www.cloudflare.com/ips-v4";
+    let upstream_port = free_port();
+    let cloudflare_upstream = spawn_upstream(upstream_port, cloudflare_answer);
+    let dns_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config_text = edited(
+        &config_toml(
+            &format!(r#"["{dns_addr}"]"#),
+            &servers(&[upstream_port]),
+            "2s",
+            metrics_addr,
+        ),
+        &format!(r#"["{OFFLINE_RANGES}"]"#),
+        &format!(r#"["{ranges_url}"]"#),
+    );
+    let forwarder = start_with(&config_text, dns_addr, metrics_addr).await;
+    let labels = [("feed", "cloudflare"), ("url", ranges_url)];
+    scrape_within(&forwarder, Duration::from_secs(30), |scraped| {
+        sample(
+            scraped,
+            "regate53_feed_last_success_timestamp_seconds",
+            &labels,
+        )
+        .is_some()
+    })
+    .await;
+
+    let request = query(1, SMALL);
+    let reply = ask_udp(forwarder.dns_addr, &request, Duration::from_secs(1)).await;
+    assert_eq!(reply.answers, cloudflare_answer(&request).answers);
+
+    // Only a forwarder with real ranges records it.
+    scrape_until(&forwarder, |scraped| {
+        sample(scraped, "regate53_verdicts_total", &[("verdict", "clean")]).is_some()
+    })
+    .await;
+
+    forwarder.stop().await;
+    cloudflare_upstream.abort();
 }

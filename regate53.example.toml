@@ -31,9 +31,13 @@ refresh = "3m"
 # How many working Cloudflare edge IPs to keep of each family, IPv4 and IPv6.
 size = 8
 refresh = "5m"
-# Cloudflare-hosted name used as TLS SNI when probing edge IPs: a bare DNS
-# name, with no port or path.
-probe_host = "cloudflare.com"
+# Cloudflare-hosted names every edge IP must serve, each a bare DNS name
+# with no port or path. They must be zones Cloudflare restricts to some of
+# its edge IPs (answering the rest with error 1034), so restricted IPs stay
+# out of the pool; cloudflare.com is not one. An IP is probed with each in
+# turn, and any one failing keeps it out.
+probe_hosts = ["hono.dev", "esm.sh"]
+# How long each probe host's request may take.
 probe_timeout = "3s"
 
 [resolver]

@@ -182,12 +182,15 @@ fn new_socket(addr: SocketAddr, socket_type: Type, protocol: Protocol) -> io::Re
 mod tests {
     use std::convert::Infallible;
     use std::future::{Future, ready};
-    use std::net::{TcpListener as StdTcpListener, UdpSocket as StdUdpSocket};
+    use std::net::{
+        IpAddr, Ipv4Addr, Ipv6Addr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket,
+    };
     use std::num::NonZeroUsize;
 
     use hickory_proto::op::Message;
 
     use super::*;
+    use crate::policy::{AddressSet, Policy, Replacements};
     use crate::resolver::{self, Transport};
 
     struct Echo;
@@ -204,12 +207,33 @@ mod tests {
         }
     }
 
+    /// Lists no address and replaces none, so every answer passes through.
+    #[derive(Debug)]
+    struct Nothing;
+
+    impl AddressSet for Nothing {
+        fn contains(&self, _addr: IpAddr) -> bool {
+            false
+        }
+    }
+
+    impl Replacements for Nothing {
+        fn pick_v4(&self, _count: usize) -> Vec<Ipv4Addr> {
+            Vec::new()
+        }
+
+        fn pick_v6(&self, _count: usize) -> Vec<Ipv6Addr> {
+            Vec::new()
+        }
+    }
+
     fn resolver() -> Resolver<Echo> {
         let settings = resolver::Settings {
             rewritten_ttl: Duration::from_secs(60),
             warm_set_size: NonZeroUsize::new(512).unwrap(),
         };
-        Resolver::new(settings, Echo)
+        let policy = Policy::new(Box::new(Nothing), Box::new(Nothing), Box::new(Nothing));
+        Resolver::new(settings, Echo, policy)
     }
 
     fn settings(addr: SocketAddr) -> Settings {

@@ -1,7 +1,9 @@
-//! Answers queries on the listener's behalf: forwards each one upstream and
-//! makes the reply match its request.
+//! Answers queries on the listener's behalf: forwards each one upstream,
+//! makes the reply match its request, and swaps blocked Cloudflare
+//! addresses in it for working ones.
 
 mod error;
+mod rewrite;
 
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -9,21 +11,20 @@ use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType};
 
+use crate::policy::Policy;
+
 pub(crate) use error::{ResolverError, Result};
 
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "read once the cache and the rewrite step are built"
-    )
-)]
 pub(crate) struct Settings {
     /// Upper bound on the TTL of rewritten answers. At least one second.
     pub(crate) rewritten_ttl: Duration,
     /// How many recently queried Cloudflare hostnames are kept warm.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read once the cache and warm loop are built")
+    )]
     pub(crate) warm_set_size: NonZeroUsize,
 }
 
@@ -56,19 +57,17 @@ pub(crate) trait Forward: Send + Sync + 'static {
 /// state held here stays shared however much of it there is.
 #[derive(Debug)]
 pub(crate) struct Resolver<F> {
-    #[expect(
-        dead_code,
-        reason = "read once the cache and the rewrite step are built"
-    )]
     settings: Settings,
     forwarder: F,
+    policy: Policy,
 }
 
 impl<F: Forward> Resolver<F> {
-    pub(crate) fn new(settings: Settings, forwarder: F) -> Self {
+    pub(crate) fn new(settings: Settings, forwarder: F, policy: Policy) -> Self {
         Self {
             settings,
             forwarder,
+            policy,
         }
     }
 
@@ -97,6 +96,11 @@ impl<F: Forward> Resolver<F> {
         // with QR unset would otherwise reach the client as a query.
         reply.metadata.message_type = MessageType::Response;
 
+        if let Some(addresses) = rewrite::answer_addresses(&reply) {
+            let verdict = self.policy.decide(&addresses);
+            rewrite::apply(&mut reply, verdict, self.settings.rewritten_ttl);
+        }
+
         Ok(reply)
     }
 }
@@ -106,15 +110,17 @@ mod tests {
     use std::convert::Infallible;
     use std::error::Error as _;
     use std::future::ready;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Mutex;
 
     use hickory_proto::op::{Query, ResponseCode};
-    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::rdata::{A, CNAME};
     use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use thiserror::Error;
 
     use super::*;
+    use crate::policy::{AddressSet, Replacements};
 
     fn settings() -> Settings {
         Settings {
@@ -123,13 +129,55 @@ mod tests {
         }
     }
 
+    /// Cloudflare's address, and blocked.
+    const BLOCKED: Ipv4Addr = Ipv4Addr::new(104, 16, 0, 2);
+    const EDGE: Ipv4Addr = Ipv4Addr::new(104, 17, 0, 1);
+
+    #[derive(Debug)]
+    struct Listed(IpAddr);
+
+    impl AddressSet for Listed {
+        fn contains(&self, addr: IpAddr) -> bool {
+            addr == self.0
+        }
+    }
+
+    /// Offers `EDGE` for IPv4 and nothing for IPv6.
+    #[derive(Debug)]
+    struct OneEdge;
+
+    impl Replacements for OneEdge {
+        fn pick_v4(&self, _count: usize) -> Vec<Ipv4Addr> {
+            vec![EDGE]
+        }
+
+        fn pick_v6(&self, _count: usize) -> Vec<Ipv6Addr> {
+            Vec::new()
+        }
+    }
+
+    /// Treats `BLOCKED` as Cloudflare's and blocked, and every other address
+    /// as no one's.
+    fn resolver_with<F: Forward>(forwarder: F) -> Resolver<F> {
+        let policy = Policy::new(
+            Box::new(Listed(BLOCKED.into())),
+            Box::new(Listed(BLOCKED.into())),
+            Box::new(OneEdge),
+        );
+        Resolver::new(settings(), forwarder, policy)
+    }
+
     fn query(id: u16, name: &str) -> Message {
+        query_of_type(id, name, RecordType::A)
+    }
+
+    fn query_of_type(id: u16, name: &str, query_type: RecordType) -> Message {
         let mut message = Message::query();
         message.metadata.id = id;
         message.metadata.recursion_desired = true;
         message
             .queries
-            .push(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+            .push(Query::query(Name::from_ascii(name).unwrap(), query_type));
         message
     }
 
@@ -194,7 +242,7 @@ mod tests {
         let mut upstream_answer = query(0xFFFF, "elsewhere.example.");
         upstream_answer.metadata.recursion_desired = false;
 
-        let resolver = Resolver::new(settings(), Canned(upstream_answer));
+        let resolver = resolver_with(Canned(upstream_answer));
         let request = query(0x1234, "example.com.");
 
         let reply = resolver.resolve(&request, Transport::Udp).await.unwrap();
@@ -222,7 +270,7 @@ mod tests {
             .additionals
             .push(a_record("extra.example.com.", Ipv4Addr::new(192, 0, 2, 3)));
 
-        let resolver = Resolver::new(settings(), Canned(upstream_answer.clone()));
+        let resolver = resolver_with(Canned(upstream_answer.clone()));
         let reply = resolver
             .resolve(&query(9, "example.com."), Transport::Udp)
             .await
@@ -238,7 +286,7 @@ mod tests {
         let mut upstream_answer = query(0, "example.com.");
         upstream_answer.metadata.response_code = ResponseCode::NXDomain;
 
-        let resolver = Resolver::new(settings(), Canned(upstream_answer));
+        let resolver = resolver_with(Canned(upstream_answer));
         let reply = resolver
             .resolve(&query(7, "example.com."), Transport::Tcp)
             .await
@@ -251,7 +299,7 @@ mod tests {
     /// truncate large answers.
     #[tokio::test]
     async fn forwards_over_the_transport_the_query_arrived_on() {
-        let resolver = Resolver::new(settings(), Recording::default());
+        let resolver = resolver_with(Recording::default());
 
         for transport in [Transport::Udp, Transport::Tcp] {
             resolver
@@ -268,7 +316,7 @@ mod tests {
 
     #[tokio::test]
     async fn forward_failure_keeps_its_cause() {
-        let resolver = Resolver::new(settings(), Failing);
+        let resolver = resolver_with(Failing);
         let err = resolver
             .resolve(&query(1, "example.com."), Transport::Udp)
             .await
@@ -279,5 +327,75 @@ mod tests {
             err.source().map(ToString::to_string).as_deref(),
             Some("no upstream answered")
         );
+    }
+
+    #[tokio::test]
+    async fn rewrites_a_blocked_cloudflare_answer() {
+        let mut upstream_answer = query(0, "example.com.");
+        upstream_answer
+            .answers
+            .push(a_record("example.com.", BLOCKED));
+
+        let reply = resolver_with(Canned(upstream_answer))
+            .resolve(&query(3, "example.com."), Transport::Udp)
+            .await
+            .unwrap();
+
+        assert_eq!(reply.answers, [a_record("example.com.", EDGE)]);
+    }
+
+    #[test]
+    fn only_answers_holding_addresses_of_the_question_reach_the_policy() {
+        let blocked_answer = |response_code| {
+            let mut upstream_answer = query(0, "example.com.");
+            upstream_answer.metadata.response_code = response_code;
+            upstream_answer
+                .answers
+                .push(a_record("example.com.", BLOCKED));
+            upstream_answer
+        };
+        let mut bare_cname = query(0, "example.com.");
+        bare_cname.answers.push(Record::from_rdata(
+            Name::from_ascii("example.com.").unwrap(),
+            60,
+            RData::CNAME(CNAME(Name::from_ascii("cdn.example.net.").unwrap())),
+        ));
+        let exchanges = [
+            (blocked_answer(ResponseCode::NXDomain), RecordType::A),
+            (blocked_answer(ResponseCode::NoError), RecordType::MX),
+            (bare_cname, RecordType::A),
+            (blocked_answer(ResponseCode::NoError), RecordType::A),
+        ];
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        ::metrics::with_local_recorder(&recorder, || {
+            for (upstream_answer, query_type) in exchanges {
+                let request = query_of_type(1, "example.com.", query_type);
+                let resolver = resolver_with(Canned(upstream_answer));
+                runtime
+                    .block_on(resolver.resolve(&request, Transport::Udp))
+                    .unwrap();
+            }
+        });
+
+        let verdicts: Vec<(String, u64)> = snapshotter
+            .snapshot()
+            .into_vec()
+            .into_iter()
+            .filter(|(key, ..)| key.key().name() == "regate53_verdicts_total")
+            .map(|(key, _, _, value)| {
+                let label = key.key().labels().next().unwrap().value().to_owned();
+                let DebugValue::Counter(count) = value else {
+                    panic!("{label} isn't a counter");
+                };
+                (label, count)
+            })
+            .collect();
+        // The last exchange alone.
+        assert_eq!(verdicts, [("rewritten".to_owned(), 1)]);
     }
 }
