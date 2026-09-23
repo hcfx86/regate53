@@ -87,7 +87,7 @@ impl Upstream {
     /// since it may carry an EDNS error code saying why.
     pub(crate) async fn forward(&self, query: &Message, transport: Transport) -> Result<Message> {
         self.try_servers(query, transport)
-            .instrument(debug_span!("forward"))
+            .instrument(debug_span!("forward_query"))
             .await
     }
 
@@ -145,7 +145,7 @@ impl Upstream {
         query: &Message,
         transport: Transport,
     ) -> Result<Message> {
-        // server and transport are already on the attempt and query spans.
+        // The server and transport are already on the attempt and query spans.
         debug!("forwarding query");
 
         // hickory replaces the query ID; `resolver` restores it.
@@ -208,7 +208,7 @@ async fn first_response(
 /// events already inside it: the per-attempt breakdown is opt-in detail,
 /// unlike the query span it nests under.
 fn attempt_span(attempt: usize, of: usize, server: SocketAddr) -> Span {
-    debug_span!("attempt", attempt, of, %server)
+    debug_span!("query_upstream", attempt, of, %server)
 }
 
 /// SERVFAIL and REFUSED describe the resolver, so another may still answer.

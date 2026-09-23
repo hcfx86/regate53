@@ -24,7 +24,6 @@ pub struct Config {
     upstream: upstream::Settings,
     cloudflare: cloudflare::Settings,
     blocklist: blocklist::Settings,
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
     pool: pool::Settings,
     resolver: resolver::Settings,
     metrics_endpoint: metrics_endpoint::Settings,
@@ -70,7 +69,6 @@ impl Config {
         &self.blocklist
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
     pub(crate) fn pool(&self) -> &pool::Settings {
         &self.pool
     }
@@ -211,7 +209,7 @@ listen = "127.0.0.1:30154"
             &pool::Settings {
                 size: NonZeroUsize::new(8).unwrap(),
                 refresh: Duration::from_mins(5),
-                probe_host: "cloudflare.com".to_owned(),
+                probe_host: "cloudflare.com".parse().unwrap(),
                 probe_timeout: Duration::from_secs(3),
             }
         );
@@ -246,8 +244,22 @@ listen = "127.0.0.1:30154"
             Some(&telemetry::Settings {
                 endpoint: "http://collector.local:4318/v1/traces".parse().unwrap(),
                 sample_ratio: 0.1,
+                dependency_events: false,
             })
         );
+    }
+
+    #[test]
+    fn parses_opentelemetry_dependency_events() {
+        let toml_text = edited(
+            FIXTURE,
+            "[metrics]",
+            "[opentelemetry]\nendpoint = \"http://collector.local:4318/v1/traces\"\nsample_ratio = 0.1\ndependency_events = true\n\n[metrics]",
+        );
+
+        let config: Config = toml_text.parse().unwrap();
+
+        assert!(config.telemetry().unwrap().dependency_events);
     }
 
     #[test]

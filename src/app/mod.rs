@@ -14,6 +14,7 @@ use crate::config::Config;
 use crate::error::{Error, ErrorKind};
 use crate::http;
 use crate::metrics_endpoint::Endpoint;
+use crate::pool::EdgePool;
 use crate::resolver::Resolver;
 use crate::server;
 use crate::telemetry::{self, TraceExport};
@@ -52,6 +53,11 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     let http_client = http::Client::new().map_err(ErrorKind::Http)?;
     let cloudflare_ranges = CloudflareRanges::new(config.cloudflare().clone(), http_client.clone());
     let blocklist = Blocklist::new(config.blocklist().clone(), http_client);
+    let edge_pool = EdgePool::new(
+        config.pool().clone(),
+        cloudflare_ranges.clone(),
+        blocklist.clone(),
+    );
     let upstream = Upstream::new(config.upstream().clone());
     let resolver = Resolver::new(config.resolver().clone(), upstream);
     let listeners = server::bind(config.server().clone(), resolver).map_err(ErrorKind::Server)?;
@@ -81,6 +87,15 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         async move {
             cancel_token
                 .run_until_cancelled(blocklist.refresh_loop())
+                .await;
+            Ok(())
+        }
+    });
+    tasks.spawn("pool maintenance".to_owned(), {
+        let cancel_token = cancel_token.clone();
+        async move {
+            cancel_token
+                .run_until_cancelled(edge_pool.maintain_loop())
                 .await;
             Ok(())
         }

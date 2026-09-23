@@ -12,7 +12,7 @@ use super::file::{
     BlocklistSection, CloudflareSection, ConfigFile, MetricsSection, OpenTelemetrySection,
     PoolSection, ResolverSection, ServerSection, UpstreamSection,
 };
-use crate::http::Url;
+use crate::http::{ProbeHost, Url};
 use crate::{blocklist, cloudflare, metrics_endpoint, pool, resolver, server, telemetry, upstream};
 
 pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
@@ -58,12 +58,12 @@ fn blocklist_settings(section: BlocklistSection) -> Result<blocklist::Settings> 
     })
 }
 
-/// By reference, since trimming `probe_host` copies it rather than taking it.
+/// By reference, since parsing `probe_host` borrows it rather than taking it.
 fn pool_settings(section: &PoolSection) -> Result<pool::Settings> {
     Ok(pool::Settings {
         size: non_zero_usize("pool.size", section.size)?,
         refresh: non_zero_duration("pool.refresh", section.refresh)?,
-        probe_host: non_blank("pool.probe_host", &section.probe_host)?,
+        probe_host: probe_host("pool.probe_host", &section.probe_host)?,
         probe_timeout: non_zero_duration("pool.probe_timeout", section.probe_timeout)?,
     })
 }
@@ -94,6 +94,7 @@ fn telemetry_settings(
             Ok(telemetry::Settings {
                 endpoint: http_or_https_url("opentelemetry.endpoint", &section.endpoint)?,
                 sample_ratio: sample_ratio("opentelemetry.sample_ratio", section.sample_ratio)?,
+                dependency_events: section.dependency_events,
             })
         })
         .transpose()
@@ -106,14 +107,19 @@ fn non_empty<T>(field: &str, values: Vec<T>) -> Result<Vec<T>> {
     Ok(values)
 }
 
-/// Trimmed, since modules trust their settings and would carry the padding
-/// into whatever they use the value for.
-fn non_blank(field: &str, value: &str) -> Result<String> {
+/// Trimmed first, since padding is a typo rather than a bad name.
+fn probe_host(field: &str, value: &str) -> Result<ProbeHost> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Err(invalid(field, "must not be empty"));
     }
-    Ok(trimmed.to_owned())
+    trimmed.parse().map_err(|source| {
+        ErrorKind::Unparseable {
+            field: field.to_owned(),
+            source: Box::new(source),
+        }
+        .into()
+    })
 }
 
 fn non_zero_duration(field: &str, duration: Duration) -> Result<Duration> {
@@ -133,7 +139,7 @@ fn https_urls(field: &str, urls: Vec<String>) -> Result<Vec<Url>> {
         .enumerate()
         .map(|(index, raw_url)| {
             let field = format!("{field}[{index}]");
-            let url: Url = raw_url.parse().map_err(|source| ErrorKind::InvalidUrl {
+            let url: Url = raw_url.parse().map_err(|source| ErrorKind::Unparseable {
                 field: field.clone(),
                 source: Box::new(source),
             })?;
@@ -150,7 +156,7 @@ fn https_urls(field: &str, urls: Vec<String>) -> Result<Vec<Url>> {
 }
 
 fn http_or_https_url(field: &str, raw_url: &str) -> Result<Url> {
-    let url: Url = raw_url.parse().map_err(|source| ErrorKind::InvalidUrl {
+    let url: Url = raw_url.parse().map_err(|source| ErrorKind::Unparseable {
         field: field.to_owned(),
         source: Box::new(source),
     })?;
@@ -282,7 +288,22 @@ mod tests {
 
         let config: Config = toml_text.parse().unwrap();
 
-        assert_eq!(config.pool().probe_host, "cloudflare.com");
+        assert_eq!(config.pool().probe_host.to_string(), "cloudflare.com");
+    }
+
+    #[test]
+    fn rejects_probe_host_that_isnt_a_bare_name() {
+        let toml_text = edited(
+            FIXTURE,
+            r#"probe_host = "cloudflare.com""#,
+            r#"probe_host = "cloudflare.com:443""#,
+        );
+        match toml_text.parse::<Config>() {
+            Err(ConfigError(ErrorKind::Unparseable { field, .. })) => {
+                assert_eq!(field, "pool.probe_host");
+            }
+            other => panic!("expected an invalid host name, got {other:?}"),
+        }
     }
 
     #[test]
@@ -372,7 +393,7 @@ mod tests {
             "not a url",
         );
         match toml_text.parse::<Config>() {
-            Err(ConfigError(ErrorKind::InvalidUrl { field, .. })) => {
+            Err(ConfigError(ErrorKind::Unparseable { field, .. })) => {
                 assert_eq!(field, "blocklist.feeds[0]");
             }
             other => panic!("expected an invalid URL, got {other:?}"),

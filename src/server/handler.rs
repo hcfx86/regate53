@@ -171,7 +171,7 @@ fn transport(request: &Request) -> Option<Transport> {
 fn query_span(request: &Request) -> Span {
     let question = request.queries.queries().first();
     info_span!(
-        "query",
+        "handle_query",
         client = %request.src(),
         transport = %request.protocol(),
         id = request.metadata.id,

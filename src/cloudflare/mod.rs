@@ -5,10 +5,11 @@ mod metrics;
 mod parse;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tokio::time::{self, MissedTickBehavior};
 use tracing::{Instrument, Span, debug, info_span, warn};
 
@@ -29,13 +30,27 @@ pub(crate) struct Settings {
 }
 
 /// Empty until a feed is first fetched, so nothing counts as Cloudflare's
-/// and every answer passes through.
-#[derive(Debug)]
+/// and every answer passes through. Clones share the published ranges.
+#[derive(Debug, Clone)]
 pub(crate) struct CloudflareRanges {
     feeds: Vec<(Url, UrlLabel)>,
     refresh: Duration,
     http_client: http::Client,
-    ranges: ArcSwap<Vec<IpNet>>,
+    ranges: Arc<ArcSwap<Ranges>>,
+}
+
+/// Split by family, since each is sampled on its own: an A record can only
+/// take an IPv4 replacement, and an AAAA record an IPv6 one.
+#[derive(Debug, Default)]
+struct Ranges {
+    v4: Vec<Ipv4Net>,
+    v6: Vec<Ipv6Net>,
+}
+
+impl Ranges {
+    fn len(&self) -> usize {
+        self.v4.len() + self.v6.len()
+    }
 }
 
 impl CloudflareRanges {
@@ -46,26 +61,35 @@ impl CloudflareRanges {
             feeds: metrics::labelled_urls(settings.ranges),
             refresh: settings.refresh,
             http_client,
-            ranges: ArcSwap::from_pointee(Vec::new()),
+            ranges: Arc::new(ArcSwap::from_pointee(Ranges::default())),
         }
     }
 
     #[cfg_attr(not(test), expect(dead_code, reason = "read once `policy` is built"))]
     pub(crate) fn contains(&self, addr: IpAddr) -> bool {
-        self.ranges.load().iter().any(|range| range.contains(&addr))
+        let ranges = self.ranges.load();
+        match addr {
+            IpAddr::V4(addr) => ranges.v4.iter().any(|range| range.contains(&addr)),
+            IpAddr::V6(addr) => ranges.v6.iter().any(|range| range.contains(&addr)),
+        }
     }
 
-    /// `count` random addresses inside the ranges, each range equally likely
-    /// whatever its size, repeats possible. Empty while the ranges are.
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
-    pub(crate) fn sample(&self, count: usize) -> Vec<IpAddr> {
-        let ranges = self.ranges.load();
-        if ranges.is_empty() {
-            return Vec::new();
-        }
-        (0..count)
-            .map(|_| random_addr_in(&ranges[rand::random_range(..ranges.len())]))
-            .collect()
+    /// True until a feed is first fetched: after that a failed fetch keeps
+    /// its last good ranges, so they never empty again.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ranges.load().len() == 0
+    }
+
+    /// `count` random addresses inside the IPv4 ranges, each range equally
+    /// likely whatever its size, repeats possible. Empty while there are no
+    /// IPv4 ranges.
+    pub(crate) fn sample_v4(&self, count: usize) -> Vec<Ipv4Addr> {
+        sample(&self.ranges.load().v4, count, random_v4_in)
+    }
+
+    /// As `sample_v4`, inside the IPv6 ranges.
+    pub(crate) fn sample_v6(&self, count: usize) -> Vec<Ipv6Addr> {
+        sample(&self.ranges.load().v6, count, random_v6_in)
     }
 
     /// Fetches every feed immediately, then again every `refresh`. Never returns;
@@ -122,7 +146,13 @@ impl CloudflareRanges {
             }
         }
 
-        let merged: Vec<IpNet> = last_good.iter().flatten().flatten().copied().collect();
+        let mut merged = Ranges::default();
+        for range in last_good.iter().flatten().flatten() {
+            match *range {
+                IpNet::V4(range) => merged.v4.push(range),
+                IpNet::V6(range) => merged.v6.push(range),
+            }
+        }
         debug!(
             ranges = merged.len(),
             failures,
@@ -150,21 +180,32 @@ fn ranges_from(url: &Url, body: &str) -> Result<Vec<IpNet>> {
 /// The root of each refresh's trace, since the loop runs outside any query.
 /// `info`, unlike `upstream`'s spans: refreshes are rare enough to trace by default.
 fn refresh_span() -> Span {
-    info_span!("refresh", feed = %metrics::FEED, sampling.priority = 1)
+    info_span!("refresh_cloudflare_ranges", sampling.priority = 1)
+}
+
+fn sample<Range: Copy, Addr>(
+    ranges: &[Range],
+    count: usize,
+    random_addr_in: fn(Range) -> Addr,
+) -> Vec<Addr> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    (0..count)
+        .map(|_| random_addr_in(ranges[rand::random_range(..ranges.len())]))
+        .collect()
 }
 
 /// A uniform pick among the range's addresses, without enumerating them.
-fn random_addr_in(range: &IpNet) -> IpAddr {
-    match range {
-        IpNet::V4(range) => {
-            let host_bits = rand::random::<u32>() & u32::from(range.hostmask());
-            IpAddr::V4(Ipv4Addr::from(u32::from(range.network()) | host_bits))
-        }
-        IpNet::V6(range) => {
-            let host_bits = rand::random::<u128>() & u128::from(range.hostmask());
-            IpAddr::V6(Ipv6Addr::from(u128::from(range.network()) | host_bits))
-        }
-    }
+fn random_v4_in(range: Ipv4Net) -> Ipv4Addr {
+    let host_bits = rand::random::<u32>() & u32::from(range.hostmask());
+    Ipv4Addr::from(u32::from(range.network()) | host_bits)
+}
+
+/// As `random_v4_in`.
+fn random_v6_in(range: Ipv6Net) -> Ipv6Addr {
+    let host_bits = rand::random::<u128>() & u128::from(range.hostmask());
+    Ipv6Addr::from(u128::from(range.network()) | host_bits)
 }
 
 #[cfg(test)]
@@ -244,7 +285,20 @@ mod tests {
         let cloudflare_ranges = cloudflare_ranges(&[IPS_V4]);
 
         assert!(!cloudflare_ranges.contains(addr("104.16.0.1")));
-        assert!(cloudflare_ranges.sample(4).is_empty());
+        assert!(cloudflare_ranges.sample_v4(4).is_empty());
+        assert!(cloudflare_ranges.sample_v6(4).is_empty());
+    }
+
+    #[test]
+    fn empty_until_a_fetch_succeeds() {
+        let cloudflare_ranges = cloudflare_ranges(&[IPS_V4]);
+        let mut last_good = vec![None];
+
+        cloudflare_ranges.publish(&mut last_good, vec![Err(fetch_failure(IPS_V4))]);
+        assert!(cloudflare_ranges.is_empty());
+
+        cloudflare_ranges.publish(&mut last_good, vec![Ok(vec![net("2606:4700::/32")])]);
+        assert!(!cloudflare_ranges.is_empty());
     }
 
     #[test]
@@ -339,37 +393,69 @@ mod tests {
         assert!(matches!(err, CloudflareError::Empty { url: failed } if failed == url));
     }
 
+    /// Which of `ranges` each sampled address falls in, `None` for outside
+    /// them all.
+    fn ranges_hit(sampled: &[IpAddr], ranges: &[IpNet]) -> HashSet<Option<IpNet>> {
+        sampled
+            .iter()
+            .map(|addr| ranges.iter().copied().find(|range| range.contains(addr)))
+            .collect()
+    }
+
     #[test]
-    fn samples_only_inside_the_ranges() {
+    fn samples_each_family_inside_its_own_ranges() {
         let cloudflare_ranges = cloudflare_ranges(&[IPS_V4]);
-        let ranges = vec![net("104.16.0.0/12"), net("2606:4700::/32")];
-        cloudflare_ranges.publish(&mut [None], vec![Ok(ranges.clone())]);
+        let v4_ranges = [net("104.16.0.0/12"), net("172.64.0.0/13")];
+        let v6_ranges = [net("2606:4700::/32"), net("2803:f800::/32")];
+        let all_ranges = [v4_ranges, v6_ranges].concat();
+        cloudflare_ranges.publish(&mut [None], vec![Ok(all_ranges)]);
 
-        let sampled = cloudflare_ranges.sample(200);
+        let sampled_v4: Vec<IpAddr> = cloudflare_ranges
+            .sample_v4(200)
+            .into_iter()
+            .map(IpAddr::V4)
+            .collect();
+        let sampled_v6: Vec<IpAddr> = cloudflare_ranges
+            .sample_v6(200)
+            .into_iter()
+            .map(IpAddr::V6)
+            .collect();
 
-        assert_eq!(sampled.len(), 200);
-        assert!(
-            sampled
-                .iter()
-                .all(|addr| ranges.iter().any(|range| range.contains(addr)))
-        );
-        let families: HashSet<bool> = sampled.iter().map(IpAddr::is_ipv4).collect();
-        assert_eq!(families.len(), 2, "both ranges are picked from");
+        assert_eq!(sampled_v4.len(), 200);
+        assert_eq!(sampled_v6.len(), 200);
+        let every_range = |ranges: &[IpNet]| ranges.iter().copied().map(Some).collect();
+        assert_eq!(ranges_hit(&sampled_v4, &v4_ranges), every_range(&v4_ranges));
+        assert_eq!(ranges_hit(&sampled_v6, &v6_ranges), every_range(&v6_ranges));
+    }
+
+    #[test]
+    fn a_family_without_ranges_samples_nothing() {
+        let cloudflare_ranges = cloudflare_ranges(&[IPS_V4]);
+        cloudflare_ranges.publish(&mut [None], vec![Ok(vec![net("104.16.0.0/12")])]);
+
+        assert_eq!(cloudflare_ranges.sample_v4(4).len(), 4);
+        assert!(cloudflare_ranges.sample_v6(4).is_empty());
     }
 
     #[test]
     fn samples_spread_across_a_range() {
-        let sampled: HashSet<IpAddr> = (0..64)
-            .map(|_| random_addr_in(&net("104.16.0.0/12")))
-            .collect();
+        let range = "104.16.0.0/12".parse().unwrap();
+
+        let sampled: HashSet<Ipv4Addr> = (0..64).map(|_| random_v4_in(range)).collect();
 
         assert!(sampled.len() > 60, "{} distinct of 64", sampled.len());
     }
 
     #[test]
     fn a_single_address_range_samples_itself() {
-        assert_eq!(random_addr_in(&net("1.2.3.4/32")), addr("1.2.3.4"));
-        assert_eq!(random_addr_in(&net("2606::1/128")), addr("2606::1"));
+        assert_eq!(
+            random_v4_in("1.2.3.4/32".parse().unwrap()),
+            Ipv4Addr::new(1, 2, 3, 4)
+        );
+        assert_eq!(
+            random_v6_in("2606::1/128".parse().unwrap()),
+            "2606::1".parse::<Ipv6Addr>().unwrap()
+        );
     }
 
     #[tokio::test]

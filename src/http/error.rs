@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use thiserror::Error;
 
 use super::Url;
@@ -10,6 +12,15 @@ pub(crate) enum HttpError {
         // reqwest doesn't re-export the parse error's type.
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
+    },
+
+    /// Anything but a bare DNS name, such as an IP address, or a name with a
+    /// port or path. No source when the name parses as some other host.
+    #[error("invalid host name `{host}`")]
+    InvalidHost {
+        host: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
     /// TLS couldn't be set up, such as with no CA certificates on the system.
@@ -28,6 +39,13 @@ pub(crate) enum HttpError {
 
     #[error("`{url}` answered with status {status}")]
     Status { url: Url, status: u16 },
+
+    #[error("failed to probe `{addr}`")]
+    Probe {
+        addr: SocketAddr,
+        #[source]
+        source: reqwest::Error,
+    },
 }
 
 pub(crate) type Result<T> = std::result::Result<T, HttpError>;

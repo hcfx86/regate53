@@ -9,8 +9,8 @@ const FEED_LAST_SUCCESS_TIMESTAMP: &str = "regate53_feed_last_success_timestamp_
 const FEED_ENTRIES: &str = "regate53_feed_entries";
 const FEED_INVALID_LINES: &str = "regate53_feed_invalid_lines";
 
-/// Shared by the metric label and the refresh span, so both spell it the same.
-pub(super) const FEED: &str = "blocklist";
+/// The `feed` label.
+const FEED: &str = "blocklist";
 
 /// The `url` label of one configured feed.
 pub(super) type UrlLabel = Arc<str>;

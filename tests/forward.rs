@@ -719,6 +719,33 @@ async fn fetches_the_blocklist_on_startup() {
     forwarder.stop().await;
 }
 
+/// The pool's rounds run from startup: every round records its evictions,
+/// zero included. Its ranges never arrive, so it stays empty and probes
+/// nothing.
+#[tokio::test]
+async fn maintains_the_edge_pool_on_startup() {
+    let forwarder = start(&servers(&[free_port()]), "2s").await;
+
+    // Every forwarder in this process records these, so only presence counts.
+    let scraped = scrape_until(&forwarder, |scraped| {
+        ["ipv4", "ipv6"].iter().all(|family| {
+            let labels = [("family", *family), ("cause", "unreachable")];
+            sample(scraped, "regate53_pool_evictions_total", &labels).is_some()
+        })
+    })
+    .await;
+
+    for family in ["ipv4", "ipv6"] {
+        let labels = [("family", family)];
+        assert!(
+            sample(&scraped, "regate53_pool_addresses", &labels).is_some(),
+            "{family}"
+        );
+    }
+
+    forwarder.stop().await;
+}
+
 /// The feed lists nothing while no block is active, so only its last
 /// success is checked, not its entries.
 #[tokio::test]

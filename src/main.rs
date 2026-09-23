@@ -49,7 +49,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    logging::init(cli.log_level, trace_export.is_some());
+    logging::init(cli.log_level, trace_export.as_ref());
 
     info!(version = %VERSION, "starting regate53");
     info!(path = %cli.config.display(), "loaded config");

@@ -28,22 +28,36 @@ pub(crate) struct Settings {
     pub(crate) endpoint: Url,
     /// Fraction of queries traced, in `(0, 1]`.
     pub(crate) sample_ratio: f64,
+    /// Whether traces also carry dependencies' `debug` events, such as
+    /// reqwest's connection steps, under the span that caused them.
+    pub(crate) dependency_events: bool,
 }
 
 /// Keeps the installed tracer provider reachable so its last spans can be
 /// flushed. The global registry stores the provider in a `static` that is
 /// never dropped, so nothing else can ever shut the batch processor down.
 #[derive(Debug)]
-pub struct TraceExport(SdkTracerProvider);
+pub struct TraceExport {
+    tracer_provider: SdkTracerProvider,
+    dependency_events: bool,
+}
 
 impl TraceExport {
+    /// Whether the subscriber should hand dependencies' `debug` events to
+    /// the exporter as well as ours. `Config` isn't readable outside the
+    /// crate, so the handle carries it to `main`.
+    #[must_use]
+    pub fn exports_dependency_events(&self) -> bool {
+        self.dependency_events
+    }
+
     /// Exports whatever the batch processor still holds. It exports on a
     /// timer, so without this the last seconds before a shutdown — the ones
     /// worth having — die with the process.
     ///
     /// A failure costs only those spans, so it is logged, not returned.
     pub fn shutdown(self) {
-        if let Err(err) = self.0.shutdown() {
+        if let Err(err) = self.tracer_provider.shutdown() {
             warn!(error = %ErrorChain(&err), "failed to flush traces");
         }
     }
@@ -70,6 +84,7 @@ pub(crate) fn install(settings: Option<Settings>) -> Result<Option<TraceExport>>
     let Some(Settings {
         endpoint,
         sample_ratio,
+        dependency_events,
     }) = settings
     else {
         return Ok(None);
@@ -90,7 +105,10 @@ pub(crate) fn install(settings: Option<Settings>) -> Result<Option<TraceExport>>
         .build();
 
     global::set_tracer_provider(tracer_provider.clone());
-    Ok(Some(TraceExport(tracer_provider)))
+    Ok(Some(TraceExport {
+        tracer_provider,
+        dependency_events,
+    }))
 }
 
 #[cfg(test)]
@@ -107,14 +125,16 @@ mod tests {
         let settings = Settings {
             endpoint: "http://127.0.0.1:4318/v1/traces".parse().unwrap(),
             sample_ratio: 1.0,
+            dependency_events: true,
         };
 
-        let trace_export = install(Some(settings)).unwrap();
+        let trace_export = install(Some(settings))
+            .unwrap()
+            .expect("configuring `[opentelemetry]` installs trace export");
 
+        assert!(trace_export.exports_dependency_events());
         // Also stops the batch processor's thread rather than leaving it
         // exporting for the rest of the test run.
-        trace_export
-            .expect("configuring `[opentelemetry]` installs trace export")
-            .shutdown();
+        trace_export.shutdown();
     }
 }

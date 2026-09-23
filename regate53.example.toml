@@ -28,10 +28,11 @@ feeds = ["https://hayahora.futbol/estado/blocked-any.txt"]
 refresh = "3m"
 
 [pool]
-# How many working Cloudflare edge IPs to keep.
+# How many working Cloudflare edge IPs to keep of each family, IPv4 and IPv6.
 size = 8
 refresh = "5m"
-# Cloudflare-hosted name used as TLS SNI when probing edge IPs.
+# Cloudflare-hosted name used as TLS SNI when probing edge IPs: a bare DNS
+# name, with no port or path.
 probe_host = "cloudflare.com"
 probe_timeout = "3s"
 
@@ -46,8 +47,12 @@ warm_set_size = 512
 listen = "127.0.0.1:30154"
 
 # Optional: omit this section to disable trace export.
-# [opentelemetry]
+[opentelemetry]
 # The collector's OTLP/HTTP traces endpoint. HTTP or HTTPS.
-# endpoint = "http://127.0.0.1:4318/v1/traces"
-# Fraction of queries traced, in (0, 1]. Feed refreshes are always traced.
-# sample_ratio = 1.0
+endpoint = "http://tempo.hcloud.hcf.internal:4318/v1/traces"
+# Fraction of queries traced, in (0, 1]. Feed refreshes and pool rounds are
+# always traced.
+sample_ratio = 1.0
+# Optional, off when omitted: also attach dependencies' debug events
+# (reqwest, hyper, rustls, hickory) to the spans that caused them.
+# dependency_events = true

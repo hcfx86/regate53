@@ -88,4 +88,7 @@ pub(super) struct MetricsSection {
 pub(super) struct OpenTelemetrySection {
     pub(super) endpoint: String,
     pub(super) sample_ratio: f64,
+    /// The only optional key, since it only adds detail: off unless set.
+    #[serde(default)]
+    pub(super) dependency_events: bool,
 }

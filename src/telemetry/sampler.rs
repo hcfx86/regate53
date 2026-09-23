@@ -61,7 +61,7 @@ mod tests {
         let sampling_result = prioritized(TINY_RATIO).should_sample(
             Some(parent_context),
             TraceId::from(trace_id),
-            "refresh",
+            "refresh_blocklist",
             &SpanKind::Internal,
             attributes,
             &[],

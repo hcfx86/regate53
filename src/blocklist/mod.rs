@@ -6,6 +6,7 @@ mod parse;
 
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -28,13 +29,13 @@ pub(crate) struct Settings {
 }
 
 /// Empty until a feed is first fetched, so nothing counts as blocked and
-/// every answer passes through.
-#[derive(Debug)]
+/// every answer passes through. Clones share the published blocklist.
+#[derive(Debug, Clone)]
 pub(crate) struct Blocklist {
     feeds: Vec<(Url, UrlLabel)>,
     refresh: Duration,
     http_client: http::Client,
-    blocked: ArcSwap<HashSet<IpAddr>>,
+    blocked: Arc<ArcSwap<HashSet<IpAddr>>>,
 }
 
 impl Blocklist {
@@ -45,11 +46,10 @@ impl Blocklist {
             feeds: metrics::labelled_urls(settings.feeds),
             refresh: settings.refresh,
             http_client,
-            blocked: ArcSwap::from_pointee(HashSet::new()),
+            blocked: Arc::new(ArcSwap::from_pointee(HashSet::new())),
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "read once `pool` is built"))]
     pub(crate) fn contains(&self, addr: IpAddr) -> bool {
         self.blocked.load().contains(&addr)
     }
@@ -144,7 +144,7 @@ fn blocked_from(url: &Url, url_label: &UrlLabel, body: &str) -> Result<HashSet<I
 /// The root of each refresh's trace, since the loop runs outside any query.
 /// `info`, unlike `upstream`'s spans: refreshes are rare enough to trace by default.
 fn refresh_span() -> Span {
-    info_span!("refresh", feed = %metrics::FEED, sampling.priority = 1)
+    info_span!("refresh_blocklist", sampling.priority = 1)
 }
 
 #[cfg(test)]
