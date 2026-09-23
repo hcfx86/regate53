@@ -8,6 +8,7 @@ use hickory_proto::rr::rdata::{A, AAAA, OPT};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use tracing::trace;
 
+use super::whole_seconds;
 use crate::policy::Verdict;
 
 /// The addresses answering `reply`'s A or AAAA question, or `None` when
@@ -48,8 +49,10 @@ pub(super) fn apply(reply: &mut Message, verdict: Verdict, rewritten_ttl: Durati
         address_owners.push(record.name.clone());
         ttl = ttl.min(record.ttl);
     }
-    // A CNAME chain's addresses all sit at its end, under the one owner.
-    let Some(owner) = address_owners.first().cloned() else {
+    if address_owners.is_empty() {
+        return;
+    }
+    let Some(owner) = chain_end(reply) else {
         return;
     };
 
@@ -79,6 +82,24 @@ pub(super) fn apply(reply: &mut Message, verdict: Verdict, rewritten_ttl: Durati
     );
 }
 
+/// The name a client ends up looking the answer under: the question's,
+/// followed through the CNAMEs in `reply`'s answer section. Bounded by that
+/// section's length, so a chain pointing back on itself still ends.
+fn chain_end(reply: &Message) -> Option<Name> {
+    let mut owner = reply.queries.first()?.name().clone();
+    for _ in 0..reply.answers.len() {
+        let target = reply.answers.iter().find_map(|record| match &record.data {
+            RData::CNAME(target) if record.name == owner => Some(target.0.clone()),
+            _ => None,
+        });
+        match target {
+            Some(target) => owner = target,
+            None => break,
+        }
+    }
+    Some(owner)
+}
+
 /// The question's type, if it is one whose answers are rewritten.
 fn address_type(reply: &Message) -> Option<RecordType> {
     let query_type = reply.queries.first()?.query_type();
@@ -90,11 +111,6 @@ fn address_rdata(addr: IpAddr) -> RData {
         IpAddr::V4(addr) => RData::A(A(addr)),
         IpAddr::V6(addr) => RData::AAAA(AAAA(addr)),
     }
-}
-
-/// Saturates, since a TTL past `u32::MAX` seconds is as good as forever.
-fn whole_seconds(duration: Duration) -> u32 {
-    u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -223,6 +239,24 @@ mod tests {
         assert_eq!(reply.authorities, upstream_reply.authorities);
         assert_eq!(reply.additionals, upstream_reply.additionals);
         assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+    }
+
+    /// An upstream that also answered under the alias must not send the
+    /// replacement there: a client follows the CNAME and looks past it.
+    #[test]
+    fn a_rewrite_answers_at_the_end_of_the_chain() {
+        let mut reply = reply(
+            RecordType::A,
+            vec![
+                a(ALIAS, 300, "104.16.0.1"),
+                cname(),
+                a(TARGET, 300, "104.16.0.2"),
+            ],
+        );
+
+        apply(&mut reply, rewrite(&["104.17.0.1"]), REWRITTEN_TTL);
+
+        assert_eq!(reply.answers, [cname(), a(TARGET, 60, "104.17.0.1")]);
     }
 
     #[test]

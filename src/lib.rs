@@ -2,6 +2,7 @@
 
 mod app;
 mod blocklist;
+mod cache;
 mod cloudflare;
 mod config;
 mod error;

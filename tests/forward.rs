@@ -77,6 +77,9 @@ fn config_toml(
         rewritten_ttl = "60s"
         warm_set_size = 512
 
+        [cache]
+        size = 10000
+
         [metrics]
         listen = "{metrics_addr}"
         "#
@@ -217,8 +220,17 @@ fn spawn_failing_upstream(port: u16) -> JoinHandle<()> {
     })
 }
 
-/// Serves `answer` over both UDP and TCP on `port`.
 fn spawn_upstream(port: u16, build_response: fn(&Message) -> Message) -> JoinHandle<()> {
+    spawn_upstream_after(port, Duration::ZERO, build_response)
+}
+
+/// Serves `build_response` over both UDP and TCP on `port`, waiting `delay`
+/// before each answer.
+fn spawn_upstream_after(
+    port: u16,
+    delay: Duration,
+    build_response: fn(&Message) -> Message,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let udp_socket = UdpSocket::bind(local(port)).await.unwrap();
         let tcp_listener = TcpListener::bind(local(port)).await.unwrap();
@@ -229,6 +241,7 @@ fn spawn_upstream(port: u16, build_response: fn(&Message) -> Message) -> JoinHan
                 received = udp_socket.recv_from(&mut buf) => {
                     let (len, from) = received.unwrap();
                     let response = build_response(&Message::from_vec(&buf[..len]).unwrap());
+                    sleep(delay).await;
                     udp_socket.send_to(&response.to_vec().unwrap(), from).await.unwrap();
                 }
                 accepted = tcp_listener.accept() => {
@@ -236,6 +249,7 @@ fn spawn_upstream(port: u16, build_response: fn(&Message) -> Message) -> JoinHan
                     tokio::spawn(async move {
                         while let Some(request) = read_tcp_message(&mut stream).await {
                             let response = build_response(&request);
+                            sleep(delay).await;
                             write_tcp_message(&mut stream, &response).await;
                         }
                     });
@@ -588,7 +602,7 @@ async fn closes_idle_tcp_connections() {
 /// hickory's series showing up proves both record into the one recorder,
 /// which needs matching `metrics` major versions.
 #[tokio::test]
-async fn serves_metrics() {
+async fn serves_metrics_and_health_checks() {
     let upstream_port = free_port();
     let stub_upstream = spawn_stub_upstream(upstream_port);
     let forwarder = start(&servers(&[upstream_port]), "2s").await;
@@ -604,6 +618,10 @@ async fn serves_metrics() {
     );
     assert!(body.contains("regate53_build_info{version="), "{body}");
     assert!(body.contains("hickory_response_codes_total"), "{body}");
+
+    let (head, body) = http_get(forwarder.metrics_addr, "/healthz").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert_eq!(body, "ok\n");
 
     let (head, _) = http_get(forwarder.metrics_addr, "/").await;
     assert!(head.starts_with("HTTP/1.1 404"), "{head}");
@@ -766,6 +784,79 @@ async fn maintains_the_edge_pool_on_startup() {
     forwarder.stop().await;
 }
 
+/// The upstream's port is this test's own label, so its single attempt
+/// shows the repeat never left the forwarder.
+#[tokio::test]
+async fn answers_a_repeated_question_from_the_cache() {
+    let upstream_port = free_port();
+    let stub_upstream = spawn_stub_upstream(upstream_port);
+    let forwarder = start(&servers(&[upstream_port]), "2s").await;
+
+    let first = ask_udp(forwarder.dns_addr, &query(1, SMALL), Duration::from_secs(1)).await;
+    let repeat = ask_udp(forwarder.dns_addr, &query(2, SMALL), Duration::from_secs(1)).await;
+
+    assert_eq!(repeat.metadata.id, 2);
+    assert_eq!(repeat.answers, first.answers);
+    let scraped = scrape(&forwarder).await;
+    let server = local(upstream_port).to_string();
+    let labels = [
+        ("server", server.as_str()),
+        ("transport", "udp"),
+        ("outcome", "answered"),
+    ];
+    assert_eq!(
+        sample(&scraped, "regate53_upstream_requests_total", &labels),
+        Some(1.0)
+    );
+    // Every forwarder in this process records it, so only presence counts.
+    let hit = [("result", "hit")];
+    assert!(sample(&scraped, "regate53_cache_requests_total", &hit).is_some());
+
+    forwarder.stop().await;
+    stub_upstream.abort();
+}
+
+/// The upstream holds its answer long enough for the second query to arrive
+/// while the first is still in flight, so it waits for that answer rather
+/// than asking again. A cache hit would leave the same one attempt, so the
+/// waiting query's own count is what tells them apart.
+#[tokio::test]
+async fn queries_asking_at_once_share_one_upstream_exchange() {
+    let upstream_port = free_port();
+    let slow_upstream =
+        spawn_upstream_after(upstream_port, Duration::from_millis(500), stub_answer);
+    let forwarder = start(&servers(&[upstream_port]), "2s").await;
+
+    let (asked_first, asked_second) = (query(1, SMALL), query(2, SMALL));
+    let (first, second) = tokio::join!(
+        ask_udp(forwarder.dns_addr, &asked_first, Duration::from_secs(3)),
+        ask_udp(forwarder.dns_addr, &asked_second, Duration::from_secs(3)),
+    );
+
+    assert_eq!(second.answers, first.answers);
+    assert_eq!(second.metadata.id, 2);
+    let scraped = scrape(&forwarder).await;
+    let server = local(upstream_port).to_string();
+    let labels = [
+        ("server", server.as_str()),
+        ("transport", "udp"),
+        ("outcome", "answered"),
+    ];
+    assert_eq!(
+        sample(&scraped, "regate53_upstream_requests_total", &labels),
+        Some(1.0)
+    );
+    // No other test coalesces, so this is the only forwarder recording it.
+    let shared = [("outcome", "shared")];
+    assert_eq!(
+        sample(&scraped, "regate53_coalesced_queries_total", &shared),
+        Some(1.0)
+    );
+
+    forwarder.stop().await;
+    slow_upstream.abort();
+}
+
 /// Cloudflare's ranges never arrive offline, so the answer is no one's and
 /// passes through.
 #[tokio::test]
@@ -847,14 +938,11 @@ async fn fetches_the_published_cloudflare_ranges() {
     forwarder.stop().await;
 }
 
-/// Real ranges and an offline blocklist, so an answer inside the ranges is
-/// Cloudflare's, unblocked, and passes through.
-#[tokio::test]
-#[ignore = "needs network"]
-async fn passes_an_unblocked_cloudflare_answer_through() {
+/// A forwarder with Cloudflare's real IPv4 ranges and an offline blocklist,
+/// returning once the ranges have arrived, so an answer inside them is
+/// Cloudflare's and unblocked.
+async fn start_with_real_ranges(upstream_port: u16) -> RunningForwarder {
     let ranges_url = "https://www.cloudflare.com/ips-v4";
-    let upstream_port = free_port();
-    let cloudflare_upstream = spawn_upstream(upstream_port, cloudflare_answer);
     let dns_addr = local(free_port());
     let metrics_addr = local(free_port());
     let config_text = edited(
@@ -878,6 +966,53 @@ async fn passes_an_unblocked_cloudflare_answer_through() {
         .is_some()
     })
     .await;
+    forwarder
+}
+
+/// A Cloudflare answer this short-lived is due at once, so the loop's next
+/// tick, within 5s, refreshes it: a second attempt against the test's own
+/// upstream, which no client asked for. Its TTL outlasts a tick with room
+/// to spare, since the pool's client builds can hold up this test's
+/// single-threaded runtime.
+#[tokio::test]
+#[ignore = "needs network"]
+async fn keeps_a_short_lived_cloudflare_answer_warm() {
+    let upstream_port = free_port();
+    let cloudflare_upstream = spawn_upstream(upstream_port, |request| {
+        let mut response = cloudflare_answer(request);
+        response.answers[0].ttl = 8;
+        response
+    });
+    let forwarder = start_with_real_ranges(upstream_port).await;
+
+    ask_udp(forwarder.dns_addr, &query(1, SMALL), Duration::from_secs(1)).await;
+
+    let server = local(upstream_port).to_string();
+    let labels = [
+        ("server", server.as_str()),
+        ("transport", "udp"),
+        ("outcome", "answered"),
+    ];
+    let scraped = scrape_within(&forwarder, Duration::from_secs(8), |scraped| {
+        sample(scraped, "regate53_upstream_requests_total", &labels) == Some(2.0)
+    })
+    .await;
+    // Every forwarder in this process records it, so only presence counts.
+    let ok = [("outcome", "ok")];
+    assert!(sample(&scraped, "regate53_warm_refreshes_total", &ok).is_some());
+
+    forwarder.stop().await;
+    cloudflare_upstream.abort();
+}
+
+/// Real ranges and an offline blocklist, so an answer inside the ranges is
+/// Cloudflare's, unblocked, and passes through.
+#[tokio::test]
+#[ignore = "needs network"]
+async fn passes_an_unblocked_cloudflare_answer_through() {
+    let upstream_port = free_port();
+    let cloudflare_upstream = spawn_upstream(upstream_port, cloudflare_answer);
+    let forwarder = start_with_real_ranges(upstream_port).await;
 
     let request = query(1, SMALL);
     let reply = ask_udp(forwarder.dns_addr, &request, Duration::from_secs(1)).await;

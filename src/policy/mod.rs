@@ -85,6 +85,12 @@ impl Policy {
         verdict
     }
 
+    /// As [`Policy::decide`], without counting the verdict: for answers
+    /// no client asked for, so the count stays one per client answer.
+    pub(crate) fn decide_uncounted(&self, addresses: &[IpAddr]) -> Verdict {
+        self.verdict(addresses)
+    }
+
     fn verdict(&self, addresses: &[IpAddr]) -> Verdict {
         let Some(first) = addresses.first() else {
             return Verdict::NonCloudflare;

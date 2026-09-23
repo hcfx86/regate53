@@ -54,8 +54,9 @@ impl Blocklist {
         self.blocked.load().contains(&addr)
     }
 
-    /// Fetches every feed immediately, then again every `refresh`. Never returns;
-    /// dropping it at any `.await` leaves the last published blocklist intact.
+    /// Fetches every feed immediately, then again every `refresh`. Never
+    /// returns; dropping it at any `.await` leaves the last published
+    /// blocklist intact.
     pub(crate) async fn refresh_loop(self) {
         let mut last_good = vec![None; self.feeds.len()];
         let mut refresh_ticker = time::interval(self.refresh);
@@ -142,7 +143,8 @@ fn blocked_from(url: &Url, url_label: &UrlLabel, body: &str) -> Result<HashSet<I
 }
 
 /// The root of each refresh's trace, since the loop runs outside any query.
-/// `info`, unlike `upstream`'s spans: refreshes are rare enough to trace by default.
+/// `info`, unlike `upstream`'s spans: refreshes are rare enough to trace by
+/// default.
 fn refresh_span() -> Span {
     info_span!("refresh_blocklist", sampling.priority = 1)
 }

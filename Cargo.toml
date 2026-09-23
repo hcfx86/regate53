@@ -22,6 +22,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 ipnet = "2"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18", default-features = false }
+moka = { version = "0.12", features = ["sync"] }
 opentelemetry = { version = "0.32", default-features = false, features = ["trace", "internal-logs"] }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "internal-logs"] }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["trace", "internal-logs"] }
@@ -30,7 +31,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 serde = { version = "1", features = ["derive"] }
 socket2 = "0.6"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
 tokio-util = "0.7"
 toml = "1"
 tracing = "0.1"

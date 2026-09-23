@@ -91,8 +91,9 @@ impl CloudflareRanges {
         sample(&self.ranges.load().v6, count, random_v6_in)
     }
 
-    /// Fetches every feed immediately, then again every `refresh`. Never returns;
-    /// dropping it at any `.await` leaves the last published ranges intact.
+    /// Fetches every feed immediately, then again every `refresh`. Never
+    /// returns; dropping it at any `.await` leaves the last published ranges
+    /// intact.
     pub(crate) async fn refresh_loop(self) {
         let mut last_good = vec![None; self.feeds.len()];
         let mut refresh_ticker = time::interval(self.refresh);
@@ -177,7 +178,8 @@ fn ranges_from(url: &Url, body: &str) -> Result<Vec<IpNet>> {
 }
 
 /// The root of each refresh's trace, since the loop runs outside any query.
-/// `info`, unlike `upstream`'s spans: refreshes are rare enough to trace by default.
+/// `info`, unlike `upstream`'s spans: refreshes are rare enough to trace by
+/// default.
 fn refresh_span() -> Span {
     info_span!("refresh_cloudflare_ranges", sampling.priority = 1)
 }

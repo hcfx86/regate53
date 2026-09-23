@@ -17,6 +17,8 @@ pub(super) struct ConfigFile {
     pub(super) blocklist: BlocklistSection,
     pub(super) pool: PoolSection,
     pub(super) resolver: ResolverSection,
+    #[serde(default)]
+    pub(super) cache: CacheSection,
     pub(super) metrics: MetricsSection,
     pub(super) opentelemetry: Option<OpenTelemetrySection>,
 }
@@ -72,6 +74,20 @@ pub(super) struct ResolverSection {
     pub(super) warm_set_size: usize,
 }
 
+/// Optional, section and key alike: the size is a memory bound that suits
+/// any home network, so there is nothing an operator must decide.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct CacheSection {
+    pub(super) size: usize,
+}
+
+impl Default for CacheSection {
+    fn default() -> Self {
+        Self { size: 10_000 }
+    }
+}
+
 /// Builds `metrics_endpoint`'s settings: a crate module named `metrics`
 /// would clash with the `metrics` crate, so only the section keeps the
 /// operator's name.
@@ -81,8 +97,8 @@ pub(super) struct MetricsSection {
     pub(super) listen: SocketAddr,
 }
 
-/// Builds `telemetry`'s settings. The only optional section: omitting it
-/// disables trace export.
+/// Builds `telemetry`'s settings. Optional: omitting it disables trace
+/// export.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct OpenTelemetrySection {

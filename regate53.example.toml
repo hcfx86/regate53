@@ -1,5 +1,5 @@
 # Example Regate53 configuration. Every setting is required, except
-# `[opentelemetry]`, which is optional.
+# `[cache]` and `[opentelemetry]`, which are optional.
 # Durations use humantime syntax: "500ms", "3s", "5m", "24h".
 
 [server]
@@ -43,11 +43,18 @@ probe_timeout = "3s"
 [resolver]
 # Upper bound on the TTL of rewritten answers.
 rewritten_ttl = "60s"
-# How many recently queried Cloudflare hostnames are kept warm.
+# How many recently queried Cloudflare names are refreshed before they
+# expire.
 warm_set_size = 512
 
+# Optional: omit this section, or any key in it, for the values shown.
+[cache]
+# Answers held at most; past it, the least used are evicted.
+size = 10000
+
 [metrics]
-# Where Prometheus scrapes GET /metrics. Keep it off public interfaces.
+# Where Prometheus scrapes GET /metrics, and GET /healthz answers liveness
+# checks. Keep it off public interfaces.
 listen = "127.0.0.1:30154"
 
 # Optional: omit this section to disable trace export.

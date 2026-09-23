@@ -8,6 +8,11 @@ pub(crate) enum ResolverError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+
+    /// No source: the query this one joined reported its own cause where it
+    /// failed, and that error isn't shareable.
+    #[error("the query already forwarding this question failed")]
+    SharedForward,
 }
 
 pub(crate) type Result<T> = std::result::Result<T, ResolverError>;

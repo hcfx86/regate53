@@ -4,6 +4,7 @@ mod adapters;
 mod tasks;
 
 use std::future::Future;
+use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -65,8 +66,14 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         Box::new(edge_pool.clone()),
     );
     let upstream = Upstream::new(config.upstream().clone());
-    let resolver = Resolver::new(config.resolver().clone(), upstream, policy);
-    let listeners = server::bind(config.server().clone(), resolver).map_err(ErrorKind::Server)?;
+    let resolver = Arc::new(Resolver::new(
+        config.resolver().clone(),
+        config.cache(),
+        upstream,
+        policy,
+    ));
+    let listeners =
+        server::bind(config.server().clone(), Arc::clone(&resolver)).map_err(ErrorKind::Server)?;
 
     let cancel_token = CancellationToken::new();
     let mut tasks = Tasks::new();
@@ -103,6 +110,13 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
             cancel_token
                 .run_until_cancelled(edge_pool.maintain_loop())
                 .await;
+            Ok(())
+        }
+    });
+    tasks.spawn("resolver warm".to_owned(), {
+        let cancel_token = cancel_token.clone();
+        async move {
+            cancel_token.run_until_cancelled(resolver.warm_loop()).await;
             Ok(())
         }
     });
@@ -162,6 +176,9 @@ probe_timeout = "3s"
 [resolver]
 rewritten_ttl = "60s"
 warm_set_size = 512
+
+[cache]
+size = 10000
 
 [metrics]
 listen = "127.0.0.1:0"

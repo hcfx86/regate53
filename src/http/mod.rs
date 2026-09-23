@@ -22,11 +22,17 @@ const USER_AGENT: &str = concat!("regate53/", env!("GIT_VERSION"));
 /// stall the caller's refresh loop for good.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Far above any feed (the blocklist's whole history is some 4k addresses,
+/// under 100 KB), and low enough that a third party's file can't fill
+/// memory.
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
 /// HTTPS only: a redirect to plain HTTP fails. Clones share one connection
 /// pool.
 #[derive(Debug, Clone)]
 pub(crate) struct Client {
     reqwest_client: reqwest::Client,
+    body_limit: usize,
 }
 
 impl Client {
@@ -35,10 +41,10 @@ impl Client {
     /// Fails if TLS can't be set up, such as when the system has no CA
     /// certificates.
     pub(crate) fn new() -> Result<Self> {
-        Self::with_timeout(FETCH_TIMEOUT)
+        Self::with_limits(FETCH_TIMEOUT, MAX_BODY_BYTES)
     }
 
-    fn with_timeout(timeout: Duration) -> Result<Self> {
+    fn with_limits(timeout: Duration, body_limit: usize) -> Result<Self> {
         metrics::describe();
         let reqwest_client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
@@ -46,7 +52,10 @@ impl Client {
             .https_only(true)
             .build()
             .map_err(|source| HttpError::Build { source })?;
-        Ok(Self { reqwest_client })
+        Ok(Self {
+            reqwest_client,
+            body_limit,
+        })
     }
 
     /// The body of `url` as UTF-8, with invalid bytes replaced rather than
@@ -54,8 +63,8 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Fails if the request fails or times out, or the status isn't a
-    /// success.
+    /// Fails if the request fails or times out, the status isn't a success,
+    /// or the body is larger than 1 MiB.
     pub(crate) async fn fetch_text(&self, url: &Url) -> Result<String> {
         self.fetch_recorded(url)
             .instrument(info_span!("fetch_url", %url))
@@ -81,7 +90,7 @@ impl Client {
             url: url.clone(),
             source: source.without_url(),
         };
-        let response = self
+        let mut response = self
             .reqwest_client
             .get(url.0.clone())
             .send()
@@ -95,7 +104,19 @@ impl Client {
                 status: status.as_u16(),
             });
         }
-        response.text().await.map_err(fetch_error)
+        // Streamed rather than trusting `content-length`, so a body stops at
+        // most one chunk past the limit whatever the server claims.
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(fetch_error)? {
+            body.extend_from_slice(&chunk);
+            if body.len() > self.body_limit {
+                return Err(HttpError::TooLarge {
+                    url: url.clone(),
+                    limit: self.body_limit,
+                });
+            }
+        }
+        Ok(String::from_utf8_lossy(&body).into_owned())
     }
 }
 
@@ -504,5 +525,27 @@ mod tests {
             matches!(err, HttpError::EdgeRestricted { ref host, .. } if *host == hosts[1].to_string()),
             "{err:?}"
         );
+    }
+
+    /// Cloudflare's IPv4 list is about 230 bytes, and sent with a
+    /// `content-length` the cap doesn't rely on.
+    #[tokio::test]
+    #[ignore = "needs network"]
+    async fn a_body_over_the_limit_is_rejected() {
+        let url: Url = "https://www.cloudflare.com/ips-v4".parse().unwrap();
+
+        let capped = Client::with_limits(FETCH_TIMEOUT, 16).unwrap();
+        let err = capped.fetch_text(&url).await.unwrap_err();
+        assert!(
+            matches!(err, HttpError::TooLarge { limit: 16, .. }),
+            "{err:?}"
+        );
+
+        let roomy = Client::with_limits(FETCH_TIMEOUT, 1024).unwrap();
+        let body = roomy.fetch_text(&url).await.unwrap();
+        assert!(body.contains("104.16.0.0/13"), "{body}");
+
+        let exact = Client::with_limits(FETCH_TIMEOUT, body.len()).unwrap();
+        assert_eq!(exact.fetch_text(&url).await.unwrap(), body);
     }
 }

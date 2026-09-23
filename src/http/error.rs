@@ -40,6 +40,9 @@ pub(crate) enum HttpError {
     #[error("`{url}` answered with status {status}")]
     Status { url: Url, status: u16 },
 
+    #[error("`{url}` sent a body over {limit} bytes")]
+    TooLarge { url: Url, limit: usize },
+
     /// reqwest's message names the probed host's URL.
     #[error("failed to probe `{addr}`")]
     Probe {

@@ -1,17 +1,27 @@
-//! Answers queries on the listener's behalf: forwards each one upstream,
-//! makes the reply match its request, and swaps blocked Cloudflare
-//! addresses in it for working ones.
+//! Answers queries on the listener's behalf: serves repeats from the
+//! cache, forwards the rest upstream once per question however many ask it
+//! at a time, makes each reply match its request, swaps blocked Cloudflare
+//! addresses in it for working ones, and keeps recently used Cloudflare
+//! answers fresh.
 
+mod cached;
+mod coalesce;
 mod error;
+mod metrics;
 mod rewrite;
+mod warm;
 
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType};
+use tracing::trace;
 
-use crate::policy::Policy;
+use crate::cache::{self, Cache};
+use crate::policy::{Policy, Verdict};
+use cached::{CacheKey, CachedReply};
+use coalesce::{InFlight, Leader, Place, Replies, Shared, Waited};
 
 pub(crate) use error::{ResolverError, Result};
 
@@ -20,11 +30,8 @@ pub(crate) use error::{ResolverError, Result};
 pub(crate) struct Settings {
     /// Upper bound on the TTL of rewritten answers. At least one second.
     pub(crate) rewritten_ttl: Duration,
-    /// How many recently queried Cloudflare hostnames are kept warm.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once the cache and warm loop are built")
-    )]
+    /// How many recently queried Cloudflare names are refreshed before they
+    /// expire.
     pub(crate) warm_set_size: NonZeroUsize,
 }
 
@@ -53,31 +60,150 @@ pub(crate) trait Forward: Send + Sync + 'static {
 
 /// The pipeline between the listener and the upstream resolvers.
 ///
-/// Shared between listeners through an `Arc` rather than cloned, so that
-/// state held here stays shared however much of it there is.
+/// Shared through an `Arc` rather than cloned, between the listeners and
+/// the warm loop, so the cache stays one.
 #[derive(Debug)]
 pub(crate) struct Resolver<F> {
     settings: Settings,
     forwarder: F,
     policy: Policy,
+    cache: Cache<CacheKey, CachedReply>,
+    in_flight: InFlight,
+}
+
+/// Who a reply is fetched for, which decides whether its verdict counts.
+#[derive(Debug, Clone, Copy)]
+enum Requester {
+    Client,
+    WarmLoop,
 }
 
 impl<F: Forward> Resolver<F> {
-    pub(crate) fn new(settings: Settings, forwarder: F, policy: Policy) -> Self {
+    pub(crate) fn new(
+        settings: Settings,
+        cache_settings: &cache::Settings,
+        forwarder: F,
+        policy: Policy,
+    ) -> Self {
+        metrics::describe();
+        let cache = Cache::new(
+            cache_settings,
+            settings.warm_set_size,
+            warm::WARM_IDLE,
+            CachedReply::is_cloudflare,
+        );
         Self {
             settings,
             forwarder,
             policy,
+            cache,
+            in_flight: InFlight::default(),
         }
     }
 
-    /// Answers `query`, which arrived over `transport`.
+    /// Answers `query`, which arrived over `transport`, from the cache when
+    /// it holds a reply to the same question, and from the query already
+    /// forwarding that question when one is in flight.
     ///
     /// # Errors
     ///
     /// Fails only if the query could not be forwarded; answers such as
     /// NXDOMAIN are successes.
     pub(crate) async fn resolve(&self, query: &Message, transport: Transport) -> Result<Message> {
+        let Some(cache_key) = CacheKey::of(query) else {
+            // Without a question there is nothing to decide, keep or share.
+            return self.fetch(query, transport).await;
+        };
+        if let Some((cached_reply, remaining)) = self.cache.get(&cache_key) {
+            trace!("answered from cache");
+            let mut reply = cached_reply.replay(remaining);
+            match_to_request(&mut reply, query);
+            return Ok(reply);
+        }
+
+        match self.in_flight.join(cache_key.clone()) {
+            Place::Leading(leader) => self.lead(leader, cache_key, query, transport).await,
+            Place::Waiting(replies) => self.wait(replies, cache_key, query, transport).await,
+        }
+    }
+
+    /// Forwards for every query asking this question at once, handing them
+    /// the reply it gets.
+    async fn lead(
+        &self,
+        mut leader: Leader<'_>,
+        cache_key: CacheKey,
+        query: &Message,
+        transport: Transport,
+    ) -> Result<Message> {
+        let resolved = self.forward_and_keep(cache_key, query, transport).await;
+        match &resolved {
+            // Transport isn't part of the cache key, so a truncated reply
+            // would reach a waiting TCP query as a UDP truncation; those
+            // queries ask for themselves instead.
+            Ok(reply) if !reply.metadata.truncation => {
+                leader.share(Shared::Reply(Box::new(reply.clone())));
+            }
+            Ok(_) => {}
+            Err(_) => leader.share(Shared::Failure),
+        }
+        resolved
+    }
+
+    /// Answers from the query already forwarding this question, or forwards
+    /// after all if that query ends with nothing to hand over.
+    ///
+    /// # Errors
+    ///
+    /// [`ResolverError::SharedForward`] if that query's forward failed; the
+    /// cause was logged where it happened.
+    async fn wait(
+        &self,
+        mut replies: Replies,
+        cache_key: CacheKey,
+        query: &Message,
+        transport: Transport,
+    ) -> Result<Message> {
+        match replies.recv().await {
+            Ok(Shared::Reply(reply)) => {
+                metrics::waited(Waited::Shared);
+                trace!("answered from a query in flight");
+                let mut reply = *reply;
+                // Matched to the leading query's request, not to this one's.
+                match_to_request(&mut reply, query);
+                Ok(reply)
+            }
+            Ok(Shared::Failure) => {
+                metrics::waited(Waited::Failed);
+                Err(ResolverError::SharedForward)
+            }
+            Err(_) => {
+                metrics::waited(Waited::Nothing);
+                self.forward_and_keep(cache_key, query, transport).await
+            }
+        }
+    }
+
+    /// Forwards `query`, applies the policy to its reply, and keeps the
+    /// reply for the queries that ask the same question later.
+    async fn forward_and_keep(
+        &self,
+        cache_key: CacheKey,
+        query: &Message,
+        transport: Transport,
+    ) -> Result<Message> {
+        let mut reply = self.fetch(query, transport).await?;
+        if let Some(cached_reply) = self.decide(&mut reply, Requester::Client) {
+            let ttl = cached_reply.ttl();
+            self.cache.insert(cache_key, cached_reply, ttl);
+        }
+        Ok(reply)
+    }
+
+    /// Forwards `query` and returns its reply matched to it, so what is
+    /// decided and rewritten follows the client's question rather than
+    /// whichever one the upstream echoed back.
+    async fn fetch(&self, query: &Message, transport: Transport) -> Result<Message> {
         let mut reply = self
             .forwarder
             .forward(query, transport)
@@ -85,24 +211,49 @@ impl<F: Forward> Resolver<F> {
             .map_err(|source| ResolverError::Forward {
                 source: Box::new(source),
             })?;
-
-        // Upstream used its own ID, and the cache will replay answers to other
-        // requests, so the reply is matched to its request here, not in `server`.
-        reply.metadata.id = query.metadata.id;
-        reply.queries.clone_from(&query.queries);
-        reply.metadata.recursion_desired = query.metadata.recursion_desired;
-        reply.metadata.recursion_available = true;
-        // `server` encodes this header as it comes, so an upstream answering
-        // with QR unset would otherwise reach the client as a query.
-        reply.metadata.message_type = MessageType::Response;
-
-        if let Some(addresses) = rewrite::answer_addresses(&reply) {
-            let verdict = self.policy.decide(&addresses);
-            rewrite::apply(&mut reply, verdict, self.settings.rewritten_ttl);
-        }
-
+        match_to_request(&mut reply, query);
         Ok(reply)
     }
+
+    /// Rewrites `reply` as the policy's verdict on it says, and returns the
+    /// entry to cache, or `None` if it mustn't be kept.
+    fn decide(&self, reply: &mut Message, requester: Requester) -> Option<CachedReply> {
+        let mut stripped = false;
+        let mut cloudflare = false;
+        if let Some(addresses) = rewrite::answer_addresses(reply) {
+            let verdict = match requester {
+                Requester::Client => self.policy.decide(&addresses),
+                Requester::WarmLoop => self.policy.decide_uncounted(&addresses),
+            };
+            stripped = matches!(verdict, Verdict::Strip);
+            // A mixed answer passes through untouched, like any other name's.
+            cloudflare = match verdict {
+                Verdict::NonCloudflare | Verdict::Mixed => false,
+                Verdict::Clean | Verdict::EmptyPool | Verdict::Strip | Verdict::Rewrite(_) => true,
+            };
+            rewrite::apply(reply, verdict, self.settings.rewritten_ttl);
+        }
+
+        let ttl = cached::cache_ttl(reply, stripped, self.settings.rewritten_ttl)?;
+        Some(CachedReply::new(reply.clone(), ttl, cloudflare))
+    }
+}
+
+/// Upstream used its own ID, and the cache replays replies to other
+/// requests, so every reply is matched to its request here, not in `server`.
+fn match_to_request(reply: &mut Message, query: &Message) {
+    reply.metadata.id = query.metadata.id;
+    reply.queries.clone_from(&query.queries);
+    reply.metadata.recursion_desired = query.metadata.recursion_desired;
+    reply.metadata.recursion_available = true;
+    // `server` encodes this header as it comes, so an upstream answering
+    // with QR unset would otherwise reach the client as a query.
+    reply.metadata.message_type = MessageType::Response;
+}
+
+/// Saturates, since a TTL past `u32::MAX` seconds is as good as forever.
+fn whole_seconds(duration: Duration) -> u32 {
+    u32::try_from(duration.as_secs()).unwrap_or(u32::MAX)
 }
 
 #[cfg(test)]
@@ -112,9 +263,10 @@ mod tests {
     use std::future::ready;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use hickory_proto::op::{Query, ResponseCode};
-    use hickory_proto::rr::rdata::{A, CNAME};
+    use hickory_proto::op::{Edns, Query, ResponseCode};
+    use hickory_proto::rr::rdata::{A, AAAA, CNAME};
     use hickory_proto::rr::{Name, RData, Record, RecordType};
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use thiserror::Error;
@@ -130,15 +282,17 @@ mod tests {
     }
 
     /// Cloudflare's address, and blocked.
-    const BLOCKED: Ipv4Addr = Ipv4Addr::new(104, 16, 0, 2);
-    const EDGE: Ipv4Addr = Ipv4Addr::new(104, 17, 0, 1);
+    pub(super) const BLOCKED: Ipv4Addr = Ipv4Addr::new(104, 16, 0, 2);
+    pub(super) const EDGE: Ipv4Addr = Ipv4Addr::new(104, 17, 0, 1);
+    /// Cloudflare's address, and blocked, with no IPv6 replacement.
+    const BLOCKED_V6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 2);
 
     #[derive(Debug)]
-    struct Listed(IpAddr);
+    struct Listed([IpAddr; 2]);
 
     impl AddressSet for Listed {
         fn contains(&self, addr: IpAddr) -> bool {
-            addr == self.0
+            self.0.contains(&addr)
         }
     }
 
@@ -156,18 +310,32 @@ mod tests {
         }
     }
 
-    /// Treats `BLOCKED` as Cloudflare's and blocked, and every other address
-    /// as no one's.
-    fn resolver_with<F: Forward>(forwarder: F) -> Resolver<F> {
-        let policy = Policy::new(
-            Box::new(Listed(BLOCKED.into())),
-            Box::new(Listed(BLOCKED.into())),
-            Box::new(OneEdge),
-        );
-        Resolver::new(settings(), forwarder, policy)
+    pub(super) fn resolver_with<F: Forward>(forwarder: F) -> Resolver<F> {
+        resolver_with_warm_set(forwarder, 512)
     }
 
-    fn query(id: u16, name: &str) -> Message {
+    /// Treats `BLOCKED` and `BLOCKED_V6` as Cloudflare's and blocked, and
+    /// every other address as no one's.
+    pub(super) fn resolver_with_warm_set<F: Forward>(
+        forwarder: F,
+        warm_set_size: usize,
+    ) -> Resolver<F> {
+        let policy = Policy::new(
+            Box::new(Listed([BLOCKED.into(), BLOCKED_V6.into()])),
+            Box::new(Listed([BLOCKED.into(), BLOCKED_V6.into()])),
+            Box::new(OneEdge),
+        );
+        let cache_settings = cache::Settings {
+            size: NonZeroUsize::new(100).unwrap(),
+        };
+        let settings = Settings {
+            warm_set_size: NonZeroUsize::new(warm_set_size).unwrap(),
+            ..settings()
+        };
+        Resolver::new(settings, &cache_settings, forwarder, policy)
+    }
+
+    pub(super) fn query(id: u16, name: &str) -> Message {
         query_of_type(id, name, RecordType::A)
     }
 
@@ -181,7 +349,7 @@ mod tests {
         message
     }
 
-    fn a_record(name: &str, addr: Ipv4Addr) -> Record {
+    pub(super) fn a_record(name: &str, addr: Ipv4Addr) -> Record {
         Record::from_rdata(Name::from_ascii(name).unwrap(), 60, RData::A(A(addr)))
     }
 
@@ -202,7 +370,7 @@ mod tests {
 
     #[derive(Debug, Error)]
     #[error("no upstream answered")]
-    struct Unavailable;
+    pub(super) struct Unavailable;
 
     struct Failing;
 
@@ -397,5 +565,142 @@ mod tests {
             .collect();
         // The last exchange alone.
         assert_eq!(verdicts, [("rewritten".to_owned(), 1)]);
+    }
+
+    /// Answers every query with the same message, counting how many it got.
+    struct Counting {
+        answer: Message,
+        calls: AtomicUsize,
+    }
+
+    impl Counting {
+        fn new(answer: Message) -> Self {
+            Self {
+                answer,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Forward for Counting {
+        type Error = Infallible;
+
+        fn forward(
+            &self,
+            _query: &Message,
+            _transport: Transport,
+        ) -> impl Future<Output = std::result::Result<Message, Self::Error>> + Send {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            ready(Ok(self.answer.clone()))
+        }
+    }
+
+    pub(super) fn answered(name: &str, records: Vec<Record>) -> Message {
+        let mut answer = query(0, name);
+        answer.answers = records;
+        answer
+    }
+
+    async fn forwards_for(resolver: &Resolver<Counting>, requests: &[Message]) -> usize {
+        for request in requests {
+            resolver.resolve(request, Transport::Udp).await.unwrap();
+        }
+        resolver.forwarder.calls.load(Ordering::Relaxed)
+    }
+
+    #[tokio::test]
+    async fn a_repeated_question_is_answered_from_the_cache() {
+        let answer = answered(
+            "example.com.",
+            vec![a_record("example.com.", Ipv4Addr::new(192, 0, 2, 1))],
+        );
+        let resolver = resolver_with(Counting::new(answer.clone()));
+        resolver
+            .resolve(&query(1, "example.com."), Transport::Udp)
+            .await
+            .unwrap();
+
+        let mut request = query(2, "EXAMPLE.com.");
+        request.metadata.recursion_desired = false;
+        let reply = resolver.resolve(&request, Transport::Tcp).await.unwrap();
+
+        assert_eq!(resolver.forwarder.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(reply.answers, answer.answers);
+        assert_eq!(reply.metadata.id, 2);
+        assert_eq!(reply.queries, request.queries);
+        assert!(!reply.metadata.recursion_desired);
+        assert!(reply.metadata.recursion_available);
+        assert_eq!(reply.metadata.message_type, MessageType::Response);
+    }
+
+    #[tokio::test]
+    async fn another_question_isnt_answered_from_the_cache() {
+        let answer = answered(
+            "example.com.",
+            vec![a_record("example.com.", Ipv4Addr::new(192, 0, 2, 1))],
+        );
+        let resolver = resolver_with(Counting::new(answer));
+        let mut dnssec_ok = query(1, "example.com.");
+        let mut edns = Edns::new();
+        edns.set_dnssec_ok(true);
+        dnssec_ok.edns = Some(edns);
+
+        let requests = [
+            query(1, "example.com."),
+            query(1, "example.org."),
+            query_of_type(1, "example.com.", RecordType::AAAA),
+            dnssec_ok,
+        ];
+
+        assert_eq!(forwards_for(&resolver, &requests).await, 4);
+    }
+
+    #[tokio::test]
+    async fn a_failure_isnt_cached() {
+        let mut answer = query(0, "example.com.");
+        answer.metadata.response_code = ResponseCode::ServFail;
+        let resolver = resolver_with(Counting::new(answer));
+
+        let requests = [query(1, "example.com."), query(2, "example.com.")];
+
+        assert_eq!(forwards_for(&resolver, &requests).await, 2);
+    }
+
+    /// The policy isn't asked again: the rewritten answer itself is kept.
+    #[tokio::test]
+    async fn a_rewritten_answer_is_cached_as_rewritten() {
+        let mut blocked = a_record("example.com.", BLOCKED);
+        blocked.ttl = 300;
+        let resolver = resolver_with(Counting::new(answered("example.com.", vec![blocked])));
+        resolver
+            .resolve(&query(1, "example.com."), Transport::Udp)
+            .await
+            .unwrap();
+
+        let reply = resolver
+            .resolve(&query(2, "example.com."), Transport::Udp)
+            .await
+            .unwrap();
+
+        assert_eq!(resolver.forwarder.calls.load(Ordering::Relaxed), 1);
+        assert_eq!(reply.answers, [a_record("example.com.", EDGE)]);
+        assert!(reply.answers[0].ttl <= 60, "{}", reply.answers[0].ttl);
+    }
+
+    /// A strip leaves NODATA without an SOA, which alone wouldn't be cached.
+    #[tokio::test]
+    async fn a_stripped_answer_is_cached() {
+        let blocked = Record::from_rdata(
+            Name::from_ascii("example.com.").unwrap(),
+            300,
+            RData::AAAA(AAAA(BLOCKED_V6)),
+        );
+        let resolver = resolver_with(Counting::new(answered("example.com.", vec![blocked])));
+        let request = query_of_type(1, "example.com.", RecordType::AAAA);
+
+        assert_eq!(
+            forwards_for(&resolver, &[request.clone(), request]).await,
+            1
+        );
     }
 }

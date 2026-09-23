@@ -24,7 +24,10 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(2);
 /// can't hold the one scrape slot past Prometheus's default 10s timeout.
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Prometheus's text exposition format.
 const TEXT_FORMAT: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+const PLAIN_TEXT: &str = "text/plain; charset=utf-8";
 
 /// Answers the one request on `stream`, then closes it.
 pub(super) async fn serve(
@@ -39,7 +42,7 @@ pub(super) async fn serve(
             method = %request.method(),
             path = %request.uri().path(),
             status = response.status().as_u16(),
-            "served metrics request"
+            "served metrics endpoint request"
         );
         ready(Ok::<_, Infallible>(response))
     });
@@ -57,22 +60,32 @@ pub(super) async fn serve(
 }
 
 fn respond<B>(request: &Request<B>, recorder_handle: &PrometheusHandle) -> Response<Full<Bytes>> {
-    if request.method() != Method::GET || request.uri().path() != "/metrics" {
-        let mut response = Response::new(Full::default());
-        *response.status_mut() = StatusCode::NOT_FOUND;
-        return response;
+    match (request.method(), request.uri().path()) {
+        (&Method::GET, "/metrics") => text(recorder_handle.render(), TEXT_FORMAT),
+        // Liveness only: Regate53 forwards correctly whatever its feeds and
+        // pool hold, so failing on them would get a working resolver restarted.
+        (&Method::GET, "/healthz") => text("ok\n".to_owned(), PLAIN_TEXT),
+        _ => {
+            let mut response = Response::new(Full::default());
+            *response.status_mut() = StatusCode::NOT_FOUND;
+            response
+        }
     }
+}
 
-    let mut response = Response::new(Full::new(Bytes::from(recorder_handle.render())));
+fn text(body: String, content_type: &'static str) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(body)));
     response
         .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_FORMAT));
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     response
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::recorder;
+    use http_body_util::BodyExt;
+
     use super::*;
 
     fn request(method: Method, path: &str) -> Request<()> {
@@ -94,9 +107,26 @@ mod tests {
         assert_eq!(response.headers()[CONTENT_TYPE], TEXT_FORMAT);
     }
 
+    #[tokio::test]
+    async fn answers_a_health_check_while_serving() {
+        let response = respond(
+            &request(Method::GET, "/healthz"),
+            &recorder::handle().unwrap(),
+        );
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], PLAIN_TEXT);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body, "ok\n");
+    }
+
     #[test]
     fn anything_else_is_not_found() {
-        for (method, path) in [(Method::POST, "/metrics"), (Method::GET, "/")] {
+        for (method, path) in [
+            (Method::POST, "/metrics"),
+            (Method::POST, "/healthz"),
+            (Method::GET, "/"),
+        ] {
             let response = respond(&request(method, path), &recorder::handle().unwrap());
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
         }

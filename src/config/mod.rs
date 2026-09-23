@@ -10,7 +10,9 @@ use std::str::FromStr;
 
 use tracing::debug;
 
-use crate::{blocklist, cloudflare, metrics_endpoint, pool, resolver, server, telemetry, upstream};
+use crate::{
+    blocklist, cache, cloudflare, metrics_endpoint, pool, resolver, server, telemetry, upstream,
+};
 
 pub use error::ConfigError;
 use error::ErrorKind;
@@ -26,6 +28,7 @@ pub struct Config {
     blocklist: blocklist::Settings,
     pool: pool::Settings,
     resolver: resolver::Settings,
+    cache: cache::Settings,
     metrics_endpoint: metrics_endpoint::Settings,
     telemetry: Option<telemetry::Settings>,
 }
@@ -75,6 +78,10 @@ impl Config {
 
     pub(crate) fn resolver(&self) -> &resolver::Settings {
         &self.resolver
+    }
+
+    pub(crate) fn cache(&self) -> &cache::Settings {
+        &self.cache
     }
 
     pub(crate) fn metrics_endpoint(&self) -> &metrics_endpoint::Settings {
@@ -134,6 +141,9 @@ probe_timeout = "3s"
 [resolver]
 rewritten_ttl = "60s"
 warm_set_size = 512
+
+[cache]
+size = 10000
 
 [metrics]
 listen = "127.0.0.1:30154"
@@ -221,12 +231,32 @@ listen = "127.0.0.1:30154"
             }
         );
         assert_eq!(
+            config.cache(),
+            &cache::Settings {
+                size: NonZeroUsize::new(10000).unwrap(),
+            }
+        );
+        assert_eq!(
             config.metrics_endpoint(),
             &metrics_endpoint::Settings {
                 listen: "127.0.0.1:30154".parse().unwrap(),
             }
         );
         assert_eq!(config.telemetry(), None);
+    }
+
+    #[test]
+    fn defaults_cache_size() {
+        for (from, to) in [("[cache]\nsize = 10000\n", ""), ("size = 10000", "")] {
+            let config: Config = edited(FIXTURE, from, to).parse().unwrap();
+
+            assert_eq!(
+                config.cache(),
+                &cache::Settings {
+                    size: NonZeroUsize::new(10_000).unwrap(),
+                }
+            );
+        }
     }
 
     #[test]

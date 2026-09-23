@@ -38,11 +38,9 @@ impl<F> Clone for Handler<F> {
 }
 
 impl<F: Forward> Handler<F> {
-    pub(super) fn new(resolver: Resolver<F>) -> Self {
+    pub(super) fn new(resolver: Arc<Resolver<F>>) -> Self {
         metrics::describe();
-        Self {
-            resolver: Arc::new(resolver),
-        }
+        Self { resolver }
     }
 
     async fn answer<R: ResponseHandler>(

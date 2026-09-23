@@ -9,11 +9,13 @@ use tracing::trace;
 use super::Config;
 use super::error::{ConfigError, ErrorKind, Result};
 use super::file::{
-    BlocklistSection, CloudflareSection, ConfigFile, MetricsSection, OpenTelemetrySection,
-    PoolSection, ResolverSection, ServerSection, UpstreamSection,
+    BlocklistSection, CacheSection, CloudflareSection, ConfigFile, MetricsSection,
+    OpenTelemetrySection, PoolSection, ResolverSection, ServerSection, UpstreamSection,
 };
 use crate::http::{ProbeHost, Url};
-use crate::{blocklist, cloudflare, metrics_endpoint, pool, resolver, server, telemetry, upstream};
+use crate::{
+    blocklist, cache, cloudflare, metrics_endpoint, pool, resolver, server, telemetry, upstream,
+};
 
 pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
     trace!("validating config");
@@ -24,6 +26,7 @@ pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
         blocklist: blocklist_settings(config_file.blocklist)?,
         pool: pool_settings(config_file.pool)?,
         resolver: resolver_settings(config_file.resolver)?,
+        cache: cache_settings(config_file.cache)?,
         metrics_endpoint: metrics_endpoint_settings(config_file.metrics),
         telemetry: telemetry_settings(config_file.opentelemetry)?,
     })
@@ -75,6 +78,12 @@ fn resolver_settings(section: ResolverSection) -> Result<resolver::Settings> {
     Ok(resolver::Settings {
         rewritten_ttl: section.rewritten_ttl,
         warm_set_size: non_zero_usize("resolver.warm_set_size", section.warm_set_size)?,
+    })
+}
+
+fn cache_settings(section: CacheSection) -> Result<cache::Settings> {
+    Ok(cache::Settings {
+        size: non_zero_usize("cache.size", section.size)?,
     })
 }
 
@@ -275,6 +284,7 @@ mod tests {
     fn rejects_zero_sizes() {
         for (from, to, field) in [
             ("size = 8", "size = 0", "pool.size"),
+            ("size = 10000", "size = 0", "cache.size"),
             (
                 "warm_set_size = 512",
                 "warm_set_size = 0",

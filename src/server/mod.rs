@@ -6,6 +6,7 @@ mod metrics;
 
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_server::Server as HickoryServer;
@@ -45,7 +46,7 @@ pub(crate) struct Settings {
 /// Fails if any address cannot be bound.
 pub(crate) fn bind<F: Forward>(
     settings: Settings,
-    resolver: Resolver<F>,
+    resolver: Arc<Resolver<F>>,
 ) -> Result<Vec<Listener<F>>> {
     let handler = Handler::new(resolver);
     let mut listeners = Vec::with_capacity(settings.listen.len() * 2);
@@ -190,6 +191,7 @@ mod tests {
     use hickory_proto::op::Message;
 
     use super::*;
+    use crate::cache;
     use crate::policy::{AddressSet, Policy, Replacements};
     use crate::resolver::{self, Transport};
 
@@ -227,13 +229,16 @@ mod tests {
         }
     }
 
-    fn resolver() -> Resolver<Echo> {
+    fn resolver() -> Arc<Resolver<Echo>> {
         let settings = resolver::Settings {
             rewritten_ttl: Duration::from_secs(60),
             warm_set_size: NonZeroUsize::new(512).unwrap(),
         };
         let policy = Policy::new(Box::new(Nothing), Box::new(Nothing), Box::new(Nothing));
-        Resolver::new(settings, Echo, policy)
+        let cache_settings = cache::Settings {
+            size: NonZeroUsize::new(100).unwrap(),
+        };
+        Arc::new(Resolver::new(settings, &cache_settings, Echo, policy))
     }
 
     fn settings(addr: SocketAddr) -> Settings {

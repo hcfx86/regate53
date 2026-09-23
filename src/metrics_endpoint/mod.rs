@@ -1,5 +1,5 @@
-//! The process's metrics recorder, and the `/metrics` endpoint serving it to
-//! Prometheus.
+//! The process's metrics recorder, and the endpoint serving it to
+//! Prometheus at `/metrics`, beside a `/healthz` liveness check.
 
 mod error;
 mod recorder;
@@ -32,11 +32,11 @@ const ACCEPT_FAILURE_BUDGET: u32 = 100;
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) struct Settings {
-    /// Where `/metrics` is served.
+    /// Where `/metrics` and `/healthz` are served.
     pub(crate) listen: SocketAddr,
 }
 
-/// A bound `/metrics` listener.
+/// A bound `/metrics` and `/healthz` listener.
 #[derive(Debug)]
 pub(crate) struct Endpoint {
     addr: SocketAddr,
