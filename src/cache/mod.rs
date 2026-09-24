@@ -171,18 +171,24 @@ where
         Some((entry.value.clone(), remaining))
     }
 
+    /// Also counts the warm entries, since this walks them every warm tick.
     fn due_at(&self, lead: Duration, now: Instant) -> Vec<K> {
-        self.recent_keys
+        let warm: Vec<(Arc<K>, Duration)> = self
+            .recent_keys
             .iter()
-            .filter(|(key, ())| {
-                self.entries.get(key.as_ref()).is_some_and(|entry| {
-                    (self.is_warmable)(&entry.value)
-                        && entry
-                            .remaining_ttl(now)
-                            .is_some_and(|remaining| remaining <= lead)
-                })
+            .filter_map(|(key, ())| {
+                let entry = self.entries.get(key.as_ref())?;
+                if !(self.is_warmable)(&entry.value) {
+                    return None;
+                }
+                let remaining = entry.remaining_ttl(now)?;
+                Some((key, remaining))
             })
-            .map(|(key, ())| K::clone(&key))
+            .collect();
+        metrics::warm_entries(warm.len());
+        warm.into_iter()
+            .filter(|(_, remaining)| *remaining <= lead)
+            .map(|(key, _)| K::clone(&key))
             .collect()
     }
 }
@@ -411,6 +417,27 @@ mod tests {
             Some(1.0)
         );
         assert_eq!(value(&recorded, "regate53_cache_entries", None), Some(0.0));
+    }
+
+    #[test]
+    fn counts_only_recent_cached_warmable_entries_as_warm() {
+        let recorded = recorded(|| {
+            let cache = cache_of(10, 10);
+            cache.insert("warm", 1, MINUTE);
+            cache.insert("unwarmable", 100, MINUTE);
+            cache.refresh("never_used", 2, MINUTE);
+            cache.insert("turned_unwarmable", 3, MINUTE);
+            cache.refresh("turned_unwarmable", 103, MINUTE);
+            cache.insert("expired", 4, Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(5));
+
+            cache.due_for_refresh(MINUTE);
+        });
+
+        assert_eq!(
+            value(&recorded, "regate53_cache_warm_entries", None),
+            Some(1.0)
+        );
     }
 
     #[test]

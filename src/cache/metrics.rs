@@ -4,6 +4,7 @@ use moka::notification::RemovalCause;
 const CACHE_REQUESTS: &str = "regate53_cache_requests_total";
 const CACHE_ENTRIES: &str = "regate53_cache_entries";
 const CACHE_EVICTIONS: &str = "regate53_cache_evictions_total";
+const CACHE_WARM_ENTRIES: &str = "regate53_cache_warm_entries";
 
 pub(super) fn describe() {
     describe_counter!(CACHE_REQUESTS, Unit::Count, "Cache lookups, by result.");
@@ -12,6 +13,11 @@ pub(super) fn describe() {
         CACHE_EVICTIONS,
         Unit::Count,
         "Entries dropped from the cache, by cause."
+    );
+    describe_gauge!(
+        CACHE_WARM_ENTRIES,
+        Unit::Count,
+        "Entries the warm loop keeps fresh: recently used, cached and warmable."
     );
 }
 
@@ -25,6 +31,14 @@ pub(super) fn miss() {
 
 pub(super) fn stored() {
     gauge!(CACHE_ENTRIES).increment(1.0);
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "exact up to 2^53 entries, far past any warm set"
+)]
+pub(super) fn warm_entries(entry_count: usize) {
+    gauge!(CACHE_WARM_ENTRIES).set(entry_count as f64);
 }
 
 /// Every removal leaves one entry fewer, a replaced one included, since
