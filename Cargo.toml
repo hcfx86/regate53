@@ -52,5 +52,6 @@ await_holding_lock = "deny"
 
 [dev-dependencies]
 metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["testing"] }
 tokio = { version = "1", features = ["io-util", "sync", "rt-multi-thread", "macros", "net", "time"] }
 tokio-rustls = { version = "0.26", default-features = false }

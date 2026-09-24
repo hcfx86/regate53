@@ -97,30 +97,43 @@ impl Client {
     async fn fetch_retrying(&self, url: &Url) -> Result<String> {
         let attempts = self.retry_delays.len() + 1;
         for (attempt, &retry_delay) in (1_usize..).zip(self.retry_delays) {
-            match self.fetch_recorded(url).await {
+            match self.fetch_attempt(url, attempt, attempts).await {
                 Err(err) if is_transient(&err) => {
-                    warn!(attempt, of = attempts, error = %ErrorChain(&err), "fetch attempt failed");
                     metrics::retry(url);
                     time::sleep(retry_delay).await;
                 }
                 fetch_result => return fetch_result,
             }
         }
-        // The caller reports the last failure, with its own context.
-        self.fetch_recorded(url).await
+        self.fetch_attempt(url, attempts, attempts).await
+    }
+
+    /// A span per attempt, so a trace marks only the attempts that failed,
+    /// whatever the ones after them did.
+    async fn fetch_attempt(&self, url: &Url, attempt: usize, of: usize) -> Result<String> {
+        self.fetch_recorded(url)
+            .instrument(info_span!("attempt_fetch", attempt, of))
+            .await
     }
 
     async fn fetch_recorded(&self, url: &Url) -> Result<String> {
-        // The URL is already on the fetch span.
+        // The URL and attempt are already on the enclosing spans.
         debug!("fetching");
         let started = Instant::now();
         let fetch_result = self.fetch(url).await;
         let elapsed = started.elapsed();
         metrics::fetch(url, &fetch_result, elapsed);
 
-        let body = fetch_result?;
-        debug!(bytes = body.len(), ?elapsed, "fetched");
-        Ok(body)
+        match fetch_result {
+            Ok(body) => {
+                debug!(bytes = body.len(), ?elapsed, "fetched");
+                Ok(body)
+            }
+            Err(err) => {
+                warn!(?elapsed, error = %ErrorChain(&err), "fetch attempt failed");
+                Err(err)
+            }
+        }
     }
 
     async fn fetch(&self, url: &Url) -> Result<String> {
