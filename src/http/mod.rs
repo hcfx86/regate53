@@ -10,9 +10,12 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use reqwest::{StatusCode, redirect};
-use tracing::{Instrument, debug, debug_span, info_span};
+use tokio::time;
+use tracing::{Instrument, debug, debug_span, info_span, warn};
 
 pub(crate) use error::{HttpError, Result};
+
+use crate::error::ErrorChain;
 
 /// Cloudflare answers some default User-Agents with 403 when serving its
 /// ranges.
@@ -27,12 +30,22 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// memory.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// The waits before each retry of a transient failure. A failed fetch
+/// otherwise waits a whole refresh, a day for Cloudflare's ranges, and one
+/// dropped handshake at startup would leave them empty that long.
+const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
 /// HTTPS only: a redirect to plain HTTP fails. Clones share one connection
 /// pool.
 #[derive(Debug, Clone)]
 pub(crate) struct Client {
-    reqwest_client: reqwest::Client,
+    connection_pool: reqwest::Client,
     body_limit: usize,
+    retry_delays: &'static [Duration],
 }
 
 impl Client {
@@ -46,29 +59,55 @@ impl Client {
 
     fn with_limits(timeout: Duration, body_limit: usize) -> Result<Self> {
         metrics::describe();
-        let reqwest_client = reqwest::Client::builder()
+        let connection_pool = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(timeout)
             .https_only(true)
             .build()
             .map_err(|source| HttpError::Build { source })?;
         Ok(Self {
-            reqwest_client,
+            connection_pool,
             body_limit,
+            retry_delays: &RETRY_DELAYS,
         })
     }
 
+    #[cfg(test)]
+    fn with_retry_delays(self, retry_delays: &'static [Duration]) -> Self {
+        Self {
+            retry_delays,
+            ..self
+        }
+    }
+
     /// The body of `url` as UTF-8, with invalid bytes replaced rather than
-    /// rejected.
+    /// rejected. A transient failure is retried 3 times, 2s, 4s and 8s
+    /// apart.
     ///
     /// # Errors
     ///
-    /// Fails if the request fails or times out, the status isn't a success,
-    /// or the body is larger than 1 MiB.
+    /// Fails with the last attempt's error if the request fails or times
+    /// out, the status isn't a success, or the body is larger than 1 MiB.
     pub(crate) async fn fetch_text(&self, url: &Url) -> Result<String> {
-        self.fetch_recorded(url)
+        self.fetch_retrying(url)
             .instrument(info_span!("fetch_url", %url))
             .await
+    }
+
+    async fn fetch_retrying(&self, url: &Url) -> Result<String> {
+        let attempts = self.retry_delays.len() + 1;
+        for (attempt, &retry_delay) in (1_usize..).zip(self.retry_delays) {
+            match self.fetch_recorded(url).await {
+                Err(err) if is_transient(&err) => {
+                    warn!(attempt, of = attempts, error = %ErrorChain(&err), "fetch attempt failed");
+                    metrics::retry(url);
+                    time::sleep(retry_delay).await;
+                }
+                fetch_result => return fetch_result,
+            }
+        }
+        // The caller reports the last failure, with its own context.
+        self.fetch_recorded(url).await
     }
 
     async fn fetch_recorded(&self, url: &Url) -> Result<String> {
@@ -91,7 +130,7 @@ impl Client {
             source: source.without_url(),
         };
         let mut response = self
-            .reqwest_client
+            .connection_pool
             .get(url.0.clone())
             .send()
             .await
@@ -117,6 +156,18 @@ impl Client {
             }
         }
         Ok(String::from_utf8_lossy(&body).into_owned())
+    }
+}
+
+/// Whether sending the same request again may succeed: the connection
+/// failed, timed out or dropped mid-body, or the server erred. A refused
+/// URL or redirect, a 4xx (429 included, since seconds apart won't lift a
+/// rate limit) or an oversized body would fail the same way again.
+fn is_transient(err: &HttpError) -> bool {
+    match err {
+        HttpError::Fetch { source, .. } => source.is_request() || source.is_body(),
+        HttpError::Status { status, .. } => (500..600).contains(status),
+        _ => false,
     }
 }
 
@@ -295,8 +346,9 @@ impl fmt::Display for ProbeHost {
 mod tests {
     use std::net::TcpListener;
 
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
     use super::*;
-    use crate::error::ErrorChain;
 
     #[test]
     fn parses_absolute_url() {
@@ -345,6 +397,96 @@ mod tests {
 
         let chain = ErrorChain(&err).to_string();
         assert_eq!(chain.matches("127.0.0.1:1").count(), 1, "{chain}");
+    }
+
+    const SHORT_RETRY_DELAYS: [Duration; 3] = [Duration::from_millis(10); 3];
+
+    /// `url` fetched once with `SHORT_RETRY_DELAYS`, and the attempts and
+    /// retries it counted.
+    fn fetch_counted(url: &Url) -> (Result<String>, u64, u64) {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let fetch_result = ::metrics::with_local_recorder(&recorder, || {
+            runtime.block_on(async {
+                let client = Client::new()
+                    .unwrap()
+                    .with_retry_delays(&SHORT_RETRY_DELAYS);
+                client.fetch_text(url).await
+            })
+        });
+
+        // One snapshot, since taking one resets every value it reads.
+        let snapshot = snapshotter.snapshot().into_vec();
+        let counted = |name: &str| {
+            snapshot
+                .iter()
+                .filter(|(key, ..)| key.key().name() == name)
+                .map(|(.., value)| match value {
+                    DebugValue::Counter(count) => *count,
+                    _ => panic!("{name} isn't a counter"),
+                })
+                .sum()
+        };
+        let attempts = counted("regate53_http_fetches_total");
+        let retries = counted("regate53_http_fetch_retries_total");
+        (fetch_result, attempts, retries)
+    }
+
+    #[test]
+    fn a_refused_connection_is_retried_then_returned() {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let url: Url = format!("https://{addr}/").parse().unwrap();
+
+        let (fetch_result, attempts, retries) = fetch_counted(&url);
+
+        let err = fetch_result.unwrap_err();
+        assert!(
+            matches!(err, HttpError::Fetch { ref source, .. } if source.is_connect()),
+            "{err:?}"
+        );
+        assert_eq!((attempts, retries), (4, 3));
+    }
+
+    #[test]
+    fn a_refused_url_is_tried_once() {
+        let url: Url = "http://127.0.0.1:1/".parse().unwrap();
+
+        let (fetch_result, attempts, retries) = fetch_counted(&url);
+
+        assert!(fetch_result.is_err());
+        assert_eq!((attempts, retries), (1, 0));
+    }
+
+    #[test]
+    fn only_server_errors_are_transient_statuses() {
+        let url: Url = "https://example.com/".parse().unwrap();
+        let transient = |status| {
+            is_transient(&HttpError::Status {
+                url: url.clone(),
+                status,
+            })
+        };
+
+        for status in [500, 502, 503, 504, 599] {
+            assert!(transient(status), "{status}");
+        }
+        for status in [400, 403, 404, 429, 499] {
+            assert!(!transient(status), "{status}");
+        }
+    }
+
+    #[test]
+    fn an_oversized_body_is_not_transient() {
+        let url: Url = "https://example.com/".parse().unwrap();
+
+        assert!(!is_transient(&HttpError::TooLarge { url, limit: 16 }));
     }
 
     #[test]
