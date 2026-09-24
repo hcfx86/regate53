@@ -27,8 +27,6 @@ const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Prometheus's text exposition format.
 const TEXT_FORMAT: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-const PLAIN_TEXT: &str = "text/plain; charset=utf-8";
-
 /// Answers the one request on `stream`, then closes it.
 pub(super) async fn serve(
     stream: TcpStream,
@@ -61,10 +59,11 @@ pub(super) async fn serve(
 
 fn respond<B>(request: &Request<B>, recorder_handle: &PrometheusHandle) -> Response<Full<Bytes>> {
     match (request.method(), request.uri().path()) {
-        (&Method::GET, "/metrics") => text(recorder_handle.render(), TEXT_FORMAT),
+        (&Method::GET, "/metrics") => metrics_response(recorder_handle.render()),
         // Liveness only: Regate53 forwards correctly whatever its feeds and
         // pool hold, so failing on them would get a working resolver restarted.
-        (&Method::GET, "/healthz") => text("ok\n".to_owned(), PLAIN_TEXT),
+        // The status says all there is to say, so the body is empty.
+        (&Method::GET, "/healthz") => Response::new(Full::default()),
         _ => {
             let mut response = Response::new(Full::default());
             *response.status_mut() = StatusCode::NOT_FOUND;
@@ -73,11 +72,11 @@ fn respond<B>(request: &Request<B>, recorder_handle: &PrometheusHandle) -> Respo
     }
 }
 
-fn text(body: String, content_type: &'static str) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from(body)));
+fn metrics_response(rendered: String) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(rendered)));
     response
         .headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+        .insert(CONTENT_TYPE, HeaderValue::from_static(TEXT_FORMAT));
     response
 }
 
@@ -115,9 +114,9 @@ mod tests {
         );
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()[CONTENT_TYPE], PLAIN_TEXT);
+        assert!(response.headers().get(CONTENT_TYPE).is_none());
         let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(body, "ok\n");
+        assert!(body.is_empty(), "{body:?}");
     }
 
     #[test]

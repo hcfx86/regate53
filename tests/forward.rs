@@ -7,17 +7,31 @@
 use std::net::{
     Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener, UdpSocket as StdUdpSocket,
 };
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
+use futures_util::StreamExt;
+use hickory_net::h2::HttpsClientStream;
+use hickory_net::runtime::TokioRuntimeProvider;
+use hickory_net::tls::default_provider;
+use hickory_net::xfer::DnsRequestSender;
+
+use hickory_proto::op::{DnsRequest, DnsRequestOptions, Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use regate53::Config;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use tokio_rustls::TlsConnector;
 
 /// Answered with more records than fit in a 512-byte UDP message.
 const LARGE: &str = "large.example.";
@@ -28,14 +42,32 @@ const SMALL: &str = "example.com.";
 const OFFLINE_RANGES: &str = "https://127.0.0.1:1/ips-v4";
 const OFFLINE_FEEDS: &str = "https://127.0.0.1:1/blocked-any.txt";
 
+/// Below Linux's ephemeral range (32768–60999 by default), where outgoing
+/// connections take their local ports, so none can take one between its
+/// check and `run` binding it.
+const TEST_PORTS: Range<u32> = 20_000..32_768;
+
+/// Starts at an offset of this process's own, so two test runs at once walk
+/// different ports.
+static NEXT_PORT: LazyLock<AtomicU32> =
+    LazyLock::new(|| AtomicU32::new(std::process::id().wrapping_mul(256)));
+
 /// Free on both UDP and TCP, since a port is used for a DNS socket pair or a
-/// metrics listener. Racy in principle, but the alternative is test-only API
-/// on `run`.
+/// metrics listener, and never handed out twice in a run: binding port 0
+/// did both, handing tests a port another test's metrics, `DoT` or `DoH`
+/// listener held on TCP alone. Another process could still bind it before
+/// `run` does, but the alternative is test-only API on `run`.
 fn free_port() -> u16 {
-    let udp_socket = StdUdpSocket::bind(("127.0.0.1", 0)).unwrap();
-    let port = udp_socket.local_addr().unwrap().port();
-    StdTcpListener::bind(("127.0.0.1", port)).expect("the UDP port is taken on TCP");
-    port
+    let port_count = TEST_PORTS.end - TEST_PORTS.start;
+    loop {
+        let offset = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % port_count;
+        let port = u16::try_from(TEST_PORTS.start + offset).unwrap();
+        if StdUdpSocket::bind(("127.0.0.1", port)).is_ok()
+            && StdTcpListener::bind(("127.0.0.1", port)).is_ok()
+        {
+            return port;
+        }
+    }
 }
 
 fn local(port: u16) -> SocketAddr {
@@ -127,7 +159,7 @@ async fn start(servers: &str, upstream_timeout: &str) -> RunningForwarder {
 
 /// Returns once `ready_addr` accepts TCP connections. The metrics address is
 /// bound first, then the DNS addresses in the order listed, UDP before TCP,
-/// so `ready_addr` must be the last DNS address listed.
+/// then any `DoT` and `DoH` addresses, so `ready_addr` must be the last of those.
 async fn start_with(
     config_text: &str,
     ready_addr: SocketAddr,
@@ -259,8 +291,9 @@ fn spawn_upstream_after(
     })
 }
 
-/// `None` once the peer is done.
-async fn read_tcp_message(stream: &mut TcpStream) -> Option<Message> {
+/// `None` once the peer is done. `DoT` frames messages as TCP does, so this
+/// reads either.
+async fn read_tcp_message(stream: &mut (impl AsyncRead + Unpin)) -> Option<Message> {
     let mut len = [0_u8; 2];
     stream.read_exact(&mut len).await.ok()?;
     let mut buf = vec![0_u8; usize::from(u16::from_be_bytes(len))];
@@ -268,11 +301,13 @@ async fn read_tcp_message(stream: &mut TcpStream) -> Option<Message> {
     Some(Message::from_vec(&buf).unwrap())
 }
 
-async fn write_tcp_message(stream: &mut TcpStream, message: &Message) {
+async fn write_tcp_message(stream: &mut (impl AsyncWrite + Unpin), message: &Message) {
     let bytes = message.to_vec().unwrap();
     let len = u16::try_from(bytes.len()).unwrap();
     stream.write_all(&len.to_be_bytes()).await.unwrap();
     stream.write_all(&bytes).await.unwrap();
+    // A TLS stream may hold the record back until flushed.
+    stream.flush().await.unwrap();
 }
 
 /// Panics if no reply comes within `wait`.
@@ -373,14 +408,15 @@ async fn start_edited(from: &str, to: &str) -> RunningForwarder {
     start_with(&config_text, dns_addr, metrics_addr).await
 }
 
-/// The value of the `name` series carrying all of `labels`, if scraped.
+/// The value of the `name` series carrying all of `labels`, if scraped; a
+/// series without labels matches only an empty `labels`.
 fn sample(scraped: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
     scraped.lines().find_map(|line| {
         let (series, value) = line.rsplit_once(' ')?;
-        let series_labels = series
-            .strip_prefix(name)?
-            .strip_prefix('{')?
-            .strip_suffix('}')?;
+        let series_labels = match series.strip_prefix(name)? {
+            "" => "",
+            labelled => labelled.strip_prefix('{')?.strip_suffix('}')?,
+        };
         let has_all = labels.iter().all(|(key, expected)| {
             series_labels
                 .split(',')
@@ -394,6 +430,115 @@ async fn ask_tcp(server: SocketAddr, request: &Message) -> Message {
     let mut stream = TcpStream::connect(server).await.unwrap();
     write_tcp_message(&mut stream, request).await;
     read_tcp_message(&mut stream).await.unwrap()
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")).join(name)
+}
+
+/// A client that trusts the certificate the encrypted listeners present.
+fn trusting_localhost_a() -> Arc<ClientConfig> {
+    let mut root_store = RootCertStore::empty();
+    root_store
+        .add(CertificateDer::from_pem_file(fixture("localhost-a.crt")).unwrap())
+        .unwrap();
+    Arc::new(
+        ClientConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+    )
+}
+
+async fn ask_dot(server: SocketAddr, request: &Message) -> Message {
+    let tcp_stream = TcpStream::connect(server).await.unwrap();
+    let mut tls_stream = TlsConnector::from(trusting_localhost_a())
+        .connect(ServerName::try_from("localhost").unwrap(), tcp_stream)
+        .await
+        .unwrap();
+    write_tcp_message(&mut tls_stream, request).await;
+    read_tcp_message(&mut tls_stream).await.unwrap()
+}
+
+async fn ask_doh(server: SocketAddr, request: &Message) -> Message {
+    let mut https_stream =
+        HttpsClientStream::builder(trusting_localhost_a(), TokioRuntimeProvider::new())
+            .build(server, Arc::from("localhost"), Arc::from(DOH_PATH))
+            .await
+            .unwrap();
+    let dns_request = DnsRequest::new(request.clone(), DnsRequestOptions::default());
+    https_stream
+        .send_message(dns_request)
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .into_message()
+}
+
+const DOH_PATH: &str = "/dns-query";
+
+/// A forwarder serving plain DNS, `DoT` and `DoH`, each on a free port, with
+/// `localhost-a` as its certificate.
+struct EncryptedForwarder {
+    forwarder: RunningForwarder,
+    tls_addr: SocketAddr,
+    https_addr: SocketAddr,
+}
+
+fn encrypted_config_toml(
+    dns_addr: SocketAddr,
+    tls_addr: SocketAddr,
+    https_addr: SocketAddr,
+    private_key: &str,
+    servers: &str,
+    metrics_addr: SocketAddr,
+) -> String {
+    let certificate = fixture("localhost-a.crt");
+    let private_key = fixture(private_key);
+    edited(
+        &config_toml(&format!(r#"["{dns_addr}"]"#), servers, "2s", metrics_addr),
+        "tcp_idle_timeout = \"5s\"\n",
+        &format!(
+            r#"tcp_idle_timeout = "5s"
+
+        [server.tls]
+        certificate = "{}"
+        private_key = "{}"
+
+        [server.dot]
+        listen = ["{tls_addr}"]
+
+        [server.doh]
+        listen = ["{https_addr}"]
+        path = "{DOH_PATH}"
+"#,
+            certificate.display(),
+            private_key.display(),
+        ),
+    )
+}
+
+async fn start_encrypted(servers: &str) -> EncryptedForwarder {
+    let dns_addr = local(free_port());
+    let tls_addr = local(free_port());
+    let https_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config_text = encrypted_config_toml(
+        dns_addr,
+        tls_addr,
+        https_addr,
+        "localhost-a.key",
+        servers,
+        metrics_addr,
+    );
+    EncryptedForwarder {
+        // DoH is bound last.
+        forwarder: start_with(&config_text, https_addr, metrics_addr).await,
+        tls_addr,
+        https_addr,
+    }
 }
 
 #[tokio::test]
@@ -422,6 +567,94 @@ async fn forwards_queries_and_shuts_down_cleanly() {
 
     forwarder.stop().await;
     stub_upstream.abort();
+}
+
+/// All 40 records arriving over each proves the query was forwarded over TCP,
+/// since the stub's UDP answer outgrows a 512-byte message.
+#[tokio::test]
+async fn answers_over_dot_and_doh() {
+    let upstream_port = free_port();
+    let stub_upstream = spawn_stub_upstream(upstream_port);
+    let encrypted_forwarder = start_encrypted(&servers(&[upstream_port])).await;
+
+    let request = query(0x4244, LARGE);
+    // hickory's DoH client sends ID 0, as RFC 8484 §4.1 asks, so HTTP caches match.
+    let replies = [
+        (
+            ask_dot(encrypted_forwarder.tls_addr, &request).await,
+            0x4244,
+        ),
+        (ask_doh(encrypted_forwarder.https_addr, &request).await, 0),
+    ];
+
+    for (reply, sent_id) in replies {
+        assert_eq!(reply.metadata.id, sent_id);
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(reply.answers.len(), 40);
+        assert!(!reply.metadata.truncation);
+    }
+
+    encrypted_forwarder.forwarder.stop().await;
+    stub_upstream.abort();
+}
+
+#[tokio::test]
+async fn records_replies_over_dot_and_doh() {
+    let upstream_port = free_port();
+    let stub_upstream = spawn_stub_upstream(upstream_port);
+    let encrypted_forwarder = start_encrypted(&servers(&[upstream_port])).await;
+
+    ask_dot(encrypted_forwarder.tls_addr, &query(1, SMALL)).await;
+    ask_doh(encrypted_forwarder.https_addr, &query(2, SMALL)).await;
+    let expected: [(&str, &[(&str, &str)]); 3] = [
+        (
+            "regate53_responses_total",
+            &[("transport", "tls"), ("outcome", "sent")],
+        ),
+        (
+            "regate53_responses_total",
+            &[("transport", "https"), ("outcome", "sent")],
+        ),
+        ("regate53_tls_certificate_loaded_timestamp_seconds", &[]),
+    ];
+    let scraped = scrape_until(&encrypted_forwarder.forwarder, |scraped| {
+        expected
+            .iter()
+            .all(|(name, labels)| sample(scraped, name, labels).is_some())
+    })
+    .await;
+
+    for (name, labels) in expected {
+        assert!(
+            sample(&scraped, name, labels).is_some(),
+            "{name} {labels:?}"
+        );
+    }
+
+    encrypted_forwarder.forwarder.stop().await;
+    stub_upstream.abort();
+}
+
+#[tokio::test]
+async fn a_key_that_isnt_the_certificates_fails_startup() {
+    let config_text = encrypted_config_toml(
+        local(free_port()),
+        local(free_port()),
+        local(free_port()),
+        "localhost-b.key",
+        &servers(&[free_port()]),
+        local(free_port()),
+    );
+    let config: Config = config_text.parse().unwrap();
+
+    let run_result = timeout(
+        Duration::from_secs(5),
+        regate53::run(config, std::future::pending()),
+    )
+    .await
+    .expect("run should fail at startup");
+
+    assert!(run_result.is_err());
 }
 
 #[tokio::test]
@@ -621,7 +854,7 @@ async fn serves_metrics_and_health_checks() {
 
     let (head, body) = http_get(forwarder.metrics_addr, "/healthz").await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert_eq!(body, "ok\n");
+    assert!(body.is_empty(), "{body}");
 
     let (head, _) = http_get(forwarder.metrics_addr, "/").await;
     assert!(head.starts_with("HTTP/1.1 404"), "{head}");

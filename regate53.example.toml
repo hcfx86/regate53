@@ -5,9 +5,27 @@
 [server]
 # Addresses to listen on, over both UDP and TCP.
 listen = ["0.0.0.0:30153", "[::]:30153"]
-# How long a TCP connection may sit idle before it is closed. RFC 7766
-# recommends a default on the order of seconds; zero is rejected.
+# How long a TCP, DoT or DoH connection may sit idle before it is closed;
+# it also bounds a TLS handshake. RFC 7766 recommends a default on the
+# order of seconds; zero is rejected.
 tcp_idle_timeout = "5s"
+
+# Optional: DNS over TLS and DNS over HTTPS, each enabled by its section.
+# Both present the certificate in [server.tls], which is required with
+# either and rejected when neither is set. The files are PEM, read at
+# startup and again within a minute of changing, so a renewal needs no
+# restart.
+# [server.tls]
+# certificate = "/var/lib/acme/dns.example.com/fullchain.pem"
+# private_key = "/var/lib/acme/dns.example.com/key.pem"
+#
+# [server.dot]
+# listen = ["0.0.0.0:853", "[::]:853"]
+#
+# [server.doh]
+# listen = ["0.0.0.0:443", "[::]:443"]
+# # Where clients POST queries. GET isn't served.
+# path = "/dns-query"
 
 [upstream]
 # Resolvers to forward queries to, tried in order.
@@ -58,12 +76,12 @@ size = 10000
 listen = "127.0.0.1:30154"
 
 # Optional: omit this section to disable trace export.
-[opentelemetry]
-# The collector's OTLP/HTTP traces endpoint. HTTP or HTTPS.
-endpoint = "http://tempo.hcloud.hcf.internal:4318/v1/traces"
-# Fraction of queries traced, in (0, 1]. Feed refreshes and pool rounds are
-# always traced.
-sample_ratio = 1.0
-# Optional, off when omitted: also attach dependencies' debug events
-# (reqwest, hyper, rustls, hickory) to the spans that caused them.
+# [opentelemetry]
+# # The collector's OTLP/HTTP traces endpoint. HTTP or HTTPS.
+# endpoint = "http://127.0.0.1:4318/v1/traces"
+# # Fraction of queries traced, in (0, 1]. Feed refreshes and pool rounds are
+# # always traced.
+# sample_ratio = 1.0
+# # Optional, off when omitted: also attach dependencies' debug events
+# # (reqwest, hyper, rustls, hickory) to the spans that caused them.
 # dependency_events = true

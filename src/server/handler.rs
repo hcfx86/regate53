@@ -150,14 +150,15 @@ fn reply_edns(request: &Request, resolved_message: &Message) -> Option<Edns> {
     Some(reply_edns)
 }
 
-/// The transport `request` arrived over, or `None` for a protocol this
-/// server doesn't serve.
+/// The transport to forward `request` over, or `None` for a protocol this
+/// server doesn't serve. `DoT` and `DoH` replies aren't truncated, as TCP's
+/// aren't, so they are forwarded over TCP.
 fn transport(request: &Request) -> Option<Transport> {
     match request.protocol() {
         Protocol::Udp => Some(Transport::Udp),
-        Protocol::Tcp => Some(Transport::Tcp),
+        Protocol::Tcp | Protocol::Tls | Protocol::Https => Some(Transport::Tcp),
         other => {
-            // Unreachable while only UDP and TCP listeners are registered.
+            // Unreachable while only UDP, TCP, DoT and DoH listeners are registered.
             warn!(transport = %other, "query arrived over an unsupported protocol");
             None
         }
@@ -233,6 +234,21 @@ mod tests {
     use super::*;
 
     const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353);
+
+    #[test]
+    fn stream_transports_forward_over_tcp() {
+        for (protocol, expected) in [
+            (Protocol::Udp, Transport::Udp),
+            (Protocol::Tcp, Transport::Tcp),
+            (Protocol::Tls, Transport::Tcp),
+            (Protocol::Https, Transport::Tcp),
+        ] {
+            let query = Message::query().to_vec().unwrap();
+            let request = Request::from_bytes(query, CLIENT, protocol).unwrap();
+
+            assert_eq!(transport(&request), Some(expected), "{protocol}");
+        }
+    }
 
     /// Round-tripped through the wire, so the OPT record is parsed the way a
     /// real query's is.

@@ -117,6 +117,14 @@ impl Leader<'_> {
     pub(super) fn share(&mut self, shared: Shared) {
         self.shared = Some(shared);
     }
+
+    /// Whether a query is waiting on this one, so a costly value isn't
+    /// built for a hand-over with nobody to take it. A query that joins
+    /// after this leaves with nothing and forwards for itself, as one
+    /// joining a truncated reply does.
+    pub(super) fn has_waiters(&self) -> bool {
+        self.replies.receiver_count() > 0
+    }
 }
 
 impl Drop for Leader<'_> {

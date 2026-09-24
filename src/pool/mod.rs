@@ -125,35 +125,20 @@ struct Probed<A> {
     restricted: usize,
 }
 
-/// Not derived, which would ask the same of `A`.
-impl<A> Default for Probed<A> {
-    fn default() -> Self {
-        Self {
+impl<A> FromIterator<(A, ProbeOutcome)> for Probed<A> {
+    fn from_iter<I: IntoIterator<Item = (A, ProbeOutcome)>>(outcomes: I) -> Self {
+        let mut probed = Self {
             reachable: Vec::new(),
             unreachable: 0,
             restricted: 0,
-        }
-    }
-}
-
-/// With [`Default`], what `StreamExt::collect` needs to gather a batch
-/// without an intermediate `Vec`.
-impl<A> Extend<(A, ProbeOutcome)> for Probed<A> {
-    fn extend<I: IntoIterator<Item = (A, ProbeOutcome)>>(&mut self, outcomes: I) {
+        };
         for (addr, outcome) in outcomes {
             match outcome {
-                ProbeOutcome::Reachable => self.reachable.push(addr),
-                ProbeOutcome::Unreachable => self.unreachable += 1,
-                ProbeOutcome::Restricted => self.restricted += 1,
+                ProbeOutcome::Reachable => probed.reachable.push(addr),
+                ProbeOutcome::Unreachable => probed.unreachable += 1,
+                ProbeOutcome::Restricted => probed.restricted += 1,
             }
         }
-    }
-}
-
-impl<A> FromIterator<(A, ProbeOutcome)> for Probed<A> {
-    fn from_iter<I: IntoIterator<Item = (A, ProbeOutcome)>>(outcomes: I) -> Self {
-        let mut probed = Self::default();
-        probed.extend(outcomes);
         probed
     }
 }
@@ -264,11 +249,12 @@ impl EdgePool {
     where
         A: Copy + Into<IpAddr>,
     {
-        stream::iter(addrs.iter().copied())
+        let outcomes: Vec<(A, ProbeOutcome)> = stream::iter(addrs.iter().copied())
             .map(|addr| async move { (addr, self.probe(family_label, addr.into()).await) })
             .buffered(MAX_CONCURRENT_PROBES)
             .collect()
-            .await
+            .await;
+        outcomes.into_iter().collect()
     }
 
     async fn probe(&self, family_label: &'static str, addr: IpAddr) -> ProbeOutcome {

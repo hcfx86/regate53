@@ -184,6 +184,7 @@ listen = "127.0.0.1:30154"
             &server::Settings {
                 listen: vec!["0.0.0.0:53".parse().unwrap(), "[::]:53".parse().unwrap()],
                 tcp_idle_timeout: Duration::from_secs(5),
+                encrypted: None,
             }
         );
         assert_eq!(
@@ -243,6 +244,74 @@ listen = "127.0.0.1:30154"
             }
         );
         assert_eq!(config.telemetry(), None);
+    }
+
+    /// The encrypted sections, placed after `[server]`'s own keys, since TOML
+    /// ends a table's keys at the next header.
+    pub(super) fn fixture_with_server_sections(server_sections: &str) -> String {
+        edited(
+            FIXTURE,
+            "tcp_idle_timeout = \"5s\"\n",
+            &format!("tcp_idle_timeout = \"5s\"\n\n{server_sections}\n"),
+        )
+    }
+
+    pub(super) const TLS_SECTION: &str = r#"
+[server.tls]
+certificate = "/var/lib/acme/dns.example.com/fullchain.pem"
+private_key = "/var/lib/acme/dns.example.com/key.pem"
+"#;
+
+    pub(super) const DOT_SECTION: &str = r#"
+[server.dot]
+listen = ["0.0.0.0:853", "[::]:853"]
+"#;
+
+    pub(super) const DOH_SECTION: &str = r#"
+[server.doh]
+listen = ["0.0.0.0:443"]
+path = "/dns-query"
+"#;
+
+    #[test]
+    fn parses_optional_dot_and_doh_sections() {
+        let toml_text =
+            fixture_with_server_sections(&format!("{TLS_SECTION}{DOT_SECTION}{DOH_SECTION}"));
+
+        let config: Config = toml_text.parse().unwrap();
+
+        assert_eq!(
+            config.server().encrypted,
+            Some(server::EncryptedSettings {
+                tls: server::TlsSettings {
+                    certificate: "/var/lib/acme/dns.example.com/fullchain.pem".into(),
+                    private_key: "/var/lib/acme/dns.example.com/key.pem".into(),
+                },
+                dot: Some(server::DotSettings {
+                    listen: vec!["0.0.0.0:853".parse().unwrap(), "[::]:853".parse().unwrap()],
+                }),
+                doh: Some(server::DohSettings {
+                    listen: vec!["0.0.0.0:443".parse().unwrap()],
+                    path: "/dns-query".to_owned(),
+                }),
+            })
+        );
+    }
+
+    #[test]
+    fn dot_and_doh_are_enabled_independently() {
+        for (server_section, expect_dot, expect_doh) in
+            [(DOT_SECTION, true, false), (DOH_SECTION, false, true)]
+        {
+            let config: Config =
+                fixture_with_server_sections(&format!("{TLS_SECTION}{server_section}"))
+                    .parse()
+                    .unwrap();
+
+            let encrypted = config.server().encrypted.as_ref().unwrap();
+            assert_eq!(encrypted.dot.is_some(), expect_dot);
+            assert_eq!(encrypted.doh.is_some(), expect_doh);
+        }
     }
 
     #[test]

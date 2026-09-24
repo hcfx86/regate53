@@ -9,8 +9,9 @@ use tracing::trace;
 use super::Config;
 use super::error::{ConfigError, ErrorKind, Result};
 use super::file::{
-    BlocklistSection, CacheSection, CloudflareSection, ConfigFile, MetricsSection,
-    OpenTelemetrySection, PoolSection, ResolverSection, ServerSection, UpstreamSection,
+    BlocklistSection, CacheSection, CloudflareSection, ConfigFile, DohSection, DotSection,
+    MetricsSection, OpenTelemetrySection, PoolSection, ResolverSection, ServerSection, TlsSection,
+    UpstreamSection,
 };
 use crate::http::{ProbeHost, Url};
 use crate::{
@@ -37,7 +38,65 @@ fn server_settings(section: ServerSection) -> Result<server::Settings> {
         listen: non_empty("server.listen", section.listen)?,
         // Zero would close every connection before its first query arrives.
         tcp_idle_timeout: non_zero_duration("server.tcp_idle_timeout", section.tcp_idle_timeout)?,
+        encrypted: encrypted_settings(section.tls, section.dot, section.doh)?,
     })
+}
+
+/// `[server.tls]` alone is rejected rather than ignored, since a certificate
+/// nothing presents is a sign `[server.dot]` or `[server.doh]` went missing.
+fn encrypted_settings(
+    tls: Option<TlsSection>,
+    dot: Option<DotSection>,
+    doh: Option<DohSection>,
+) -> Result<Option<server::EncryptedSettings>> {
+    let dot = dot.map(dot_settings).transpose()?;
+    let doh = doh.map(doh_settings).transpose()?;
+
+    match (tls, dot.is_some() || doh.is_some()) {
+        (None, false) => Ok(None),
+        (Some(_), false) => Err(invalid(
+            "server.tls",
+            "unused without `server.dot` or `server.doh`",
+        )),
+        (None, true) => Err(ErrorKind::Missing {
+            section: "server.tls",
+            reason: "required by `server.dot` and `server.doh`",
+        }
+        .into()),
+        (Some(tls), true) => Ok(Some(server::EncryptedSettings {
+            tls: server::TlsSettings {
+                certificate: tls.certificate,
+                private_key: tls.private_key,
+            },
+            dot,
+            doh,
+        })),
+    }
+}
+
+fn dot_settings(section: DotSection) -> Result<server::DotSettings> {
+    Ok(server::DotSettings {
+        listen: non_empty("server.dot.listen", section.listen)?,
+    })
+}
+
+fn doh_settings(section: DohSection) -> Result<server::DohSettings> {
+    Ok(server::DohSettings {
+        listen: non_empty("server.doh.listen", section.listen)?,
+        path: doh_path("server.doh.path", section.path)?,
+    })
+}
+
+/// hickory compares the request's path alone, so a query or fragment here
+/// would match nothing.
+fn doh_path(field: &str, path: String) -> Result<String> {
+    if !path.starts_with('/') || path.contains(['?', '#']) {
+        return Err(invalid(
+            field,
+            "must be a path starting with `/`, without a query or fragment",
+        ));
+    }
+    Ok(path)
 }
 
 fn upstream_settings(section: UpstreamSection) -> Result<upstream::Settings> {
@@ -201,7 +260,9 @@ fn invalid(field: &str, reason: &'static str) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use crate::config::error::ErrorKind;
-    use crate::config::tests::{FIXTURE, edited};
+    use crate::config::tests::{
+        DOH_SECTION, DOT_SECTION, FIXTURE, TLS_SECTION, edited, fixture_with_server_sections,
+    };
     use crate::config::{Config, ConfigError};
 
     fn rejection(toml_text: &str) -> (String, &'static str) {
@@ -371,6 +432,75 @@ mod tests {
             rejection(&toml_text),
             ("cloudflare.ranges[1]".to_owned(), "must be an https URL")
         );
+    }
+
+    #[test]
+    fn rejects_tls_without_dot_or_doh() {
+        let toml_text = fixture_with_server_sections(TLS_SECTION);
+        assert_eq!(
+            rejection(&toml_text),
+            (
+                "server.tls".to_owned(),
+                "unused without `server.dot` or `server.doh`"
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_dot_or_doh_without_tls() {
+        for server_sections in [DOT_SECTION, DOH_SECTION] {
+            match fixture_with_server_sections(server_sections).parse::<Config>() {
+                Err(ConfigError(ErrorKind::Missing { section, .. })) => {
+                    assert_eq!(section, "server.tls");
+                }
+                other => panic!("expected a missing section, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_empty_encrypted_listen_lists() {
+        for (section, from, field) in [
+            (
+                DOT_SECTION,
+                r#"listen = ["0.0.0.0:853", "[::]:853"]"#,
+                "server.dot.listen",
+            ),
+            (
+                DOH_SECTION,
+                r#"listen = ["0.0.0.0:443"]"#,
+                "server.doh.listen",
+            ),
+        ] {
+            let toml_text = fixture_with_server_sections(&format!(
+                "{TLS_SECTION}{}",
+                edited(section, from, "listen = []")
+            ));
+            assert_eq!(
+                rejection(&toml_text),
+                (field.to_owned(), "must not be empty")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_doh_paths_hickory_would_never_match() {
+        for path in ["dns-query", "", "/dns-query?dns=x", "/dns-query#x"] {
+            let doh_section = edited(
+                DOH_SECTION,
+                r#"path = "/dns-query""#,
+                &format!(r#"path = "{path}""#),
+            );
+            let toml_text = fixture_with_server_sections(&format!("{TLS_SECTION}{doh_section}"));
+            assert_eq!(
+                rejection(&toml_text),
+                (
+                    "server.doh.path".to_owned(),
+                    "must be a path starting with `/`, without a query or fragment"
+                ),
+                "{path}"
+            );
+        }
     }
 
     /// `[opentelemetry]` isn't in `FIXTURE`, since it's optional; inject it

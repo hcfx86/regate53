@@ -4,6 +4,7 @@
 //! everything else is left to `validate`.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -29,6 +30,33 @@ pub(super) struct ServerSection {
     pub(super) listen: Vec<SocketAddr>,
     #[serde(with = "humantime_serde")]
     pub(super) tcp_idle_timeout: Duration,
+    /// Required exactly when `dot` or `doh` is present, which `validate`
+    /// checks.
+    pub(super) tls: Option<TlsSection>,
+    /// Optional: omitting it disables `DoT`.
+    pub(super) dot: Option<DotSection>,
+    /// Optional: omitting it disables `DoH`.
+    pub(super) doh: Option<DohSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct TlsSection {
+    pub(super) certificate: PathBuf,
+    pub(super) private_key: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DotSection {
+    pub(super) listen: Vec<SocketAddr>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DohSection {
+    pub(super) listen: Vec<SocketAddr>,
+    pub(super) path: String,
 }
 
 #[derive(Debug, Deserialize)]

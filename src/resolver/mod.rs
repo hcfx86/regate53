@@ -35,7 +35,8 @@ pub(crate) struct Settings {
     pub(crate) warm_set_size: NonZeroUsize,
 }
 
-/// The transport a query arrived over, which it is also forwarded over.
+/// The transport a query is forwarded over: the one it arrived on, with `DoT`
+/// and `DoH` as TCP, whose replies aren't truncated either.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub(crate) enum Transport {
@@ -111,7 +112,8 @@ impl<F: Forward> Resolver<F> {
     /// NXDOMAIN are successes.
     pub(crate) async fn resolve(&self, query: &Message, transport: Transport) -> Result<Message> {
         let Some(cache_key) = CacheKey::of(query) else {
-            // Without a question there is nothing to decide, keep or share.
+            // Without one question to key on there is nothing to decide,
+            // keep or share.
             return self.fetch(query, transport).await;
         };
         if let Some((cached_reply, remaining)) = self.cache.get(&cache_key) {
@@ -138,11 +140,14 @@ impl<F: Forward> Resolver<F> {
     ) -> Result<Message> {
         let resolved = self.forward_and_keep(cache_key, query, transport).await;
         match &resolved {
-            // Transport isn't part of the cache key, so a truncated reply
-            // would reach a waiting TCP query as a UDP truncation; those
-            // queries ask for themselves instead.
+            // Transport isn't part of the cache key, so a UDP truncation
+            // must not reach a query that may have arrived over TCP.
             Ok(reply) if !reply.metadata.truncation => {
-                leader.share(Shared::Reply(Box::new(reply.clone())));
+                // Cloned only for a query that is waiting: with none, the
+                // next one finds the cache filled anyway.
+                if leader.has_waiters() {
+                    leader.share(Shared::Reply(Box::new(reply.clone())));
+                }
             }
             Ok(_) => {}
             Err(_) => leader.share(Shared::Failure),

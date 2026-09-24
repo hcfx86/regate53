@@ -124,11 +124,11 @@ impl Policy {
                 .collect(),
         };
         if !replacements.is_empty() {
-            Verdict::Rewrite(replacements)
-        // Picked, not counted: with every IPv4 member blocked there is no
-        // rewritten A answer to fall back on, and stripping would strand the
-        // client.
-        } else if first.is_ipv6() && !self.edge_pool.pick_v4(1).is_empty() {
+            return Verdict::Rewrite(replacements);
+        }
+        // Picked rather than counted: with every IPv4 member blocked too,
+        // stripping would leave the client nothing at all.
+        if first.is_ipv6() && !self.edge_pool.pick_v4(1).is_empty() {
             Verdict::Strip
         } else {
             Verdict::EmptyPool

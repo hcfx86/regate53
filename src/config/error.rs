@@ -36,6 +36,13 @@ pub(super) enum ErrorKind {
     #[error("invalid value for `{field}`: {reason}")]
     Invalid { field: String, reason: &'static str },
 
+    /// An optional section that another section present requires.
+    #[error("missing section `{section}`: {reason}")]
+    Missing {
+        section: &'static str,
+        reason: &'static str,
+    },
+
     /// A URL or host name `http` couldn't parse. Boxed because `HttpError`
     /// is large.
     #[error("invalid value for `{field}`")]

@@ -74,10 +74,9 @@ where
     K: Hash + Eq + Clone + Send + Sync + 'static,
     V: Clone + Send + Sync + 'static,
 {
-    /// Only a value `is_warmable` accepts makes its use count, and a key
-    /// counts as recently used, and so as one [`Cache::due_for_refresh`]
-    /// considers, while it is among the last `warm_set_size` keys used and
-    /// was used within `warm_idle`.
+    /// Only a warmable value's use keeps its key recent, and only recent
+    /// keys are ever due. A key stays recent while it is among the last
+    /// `warm_set_size` used and was used within `warm_idle`.
     pub(crate) fn new(
         settings: &Settings,
         warm_set_size: NonZeroUsize,

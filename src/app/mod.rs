@@ -18,7 +18,7 @@ use crate::metrics_endpoint::Endpoint;
 use crate::policy::Policy;
 use crate::pool::EdgePool;
 use crate::resolver::Resolver;
-use crate::server;
+use crate::server::{self, BoundListeners};
 use crate::telemetry::{self, TraceExport};
 use crate::upstream::Upstream;
 use tasks::Tasks;
@@ -72,7 +72,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         upstream,
         policy,
     ));
-    let listeners =
+    let bound_listeners =
         server::bind(config.server().clone(), Arc::clone(&resolver)).map_err(ErrorKind::Server)?;
 
     let cancel_token = CancellationToken::new();
@@ -120,15 +120,7 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
             Ok(())
         }
     });
-    for listener in listeners {
-        let cancel_token = cancel_token.clone();
-        tasks.spawn(listener.name(), async move {
-            listener
-                .serve(cancel_token)
-                .await
-                .map_err(|source| ErrorKind::Server(source).into())
-        });
-    }
+    spawn_serving(&mut tasks, bound_listeners, &cancel_token);
 
     let serve_result = tokio::select! {
         () = shutdown => {
@@ -143,6 +135,34 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
     let drain_result = tasks.drain().await;
 
     serve_result.and(drain_result)
+}
+
+/// Every listener, and the reload of the certificate `DoT` and `DoH` present.
+fn spawn_serving(
+    tasks: &mut Tasks,
+    bound_listeners: BoundListeners<Upstream>,
+    cancel_token: &CancellationToken,
+) {
+    if let Some(certificate_reloader) = bound_listeners.certificate_reloader {
+        tasks.spawn("TLS certificate reload".to_owned(), {
+            let cancel_token = cancel_token.clone();
+            async move {
+                cancel_token
+                    .run_until_cancelled(certificate_reloader.reload_loop())
+                    .await;
+                Ok(())
+            }
+        });
+    }
+    for listener in bound_listeners.listeners {
+        let cancel_token = cancel_token.clone();
+        tasks.spawn(listener.name(), async move {
+            listener
+                .serve(cancel_token)
+                .await
+                .map_err(|source| ErrorKind::Server(source).into())
+        });
+    }
 }
 
 #[cfg(test)]

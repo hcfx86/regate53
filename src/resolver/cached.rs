@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use hickory_proto::op::{Edns, Message, Query, ResponseCode};
+use hickory_proto::op::{Edns, Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
 
 use super::whole_seconds;
@@ -13,19 +13,30 @@ use super::whole_seconds;
 const UNFRAGMENTED_PAYLOAD: u16 = 1232;
 
 /// Queries share a reply only when they ask the same question, case aside,
-/// with the same interest in DNSSEC records.
+/// with the same interest in DNSSEC records and the same demand for
+/// validation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct CacheKey {
     name: LowerName,
     query_type: RecordType,
     query_class: DNSClass,
     dnssec_ok: bool,
+    /// A CD=1 client asks the upstream to skip validation, so the answer it
+    /// may get must not reach one that asked for it.
+    checking_disabled: bool,
 }
 
 impl CacheKey {
-    /// `None` for a query without a question, which has nothing to share.
+    /// `None` for anything but a QUERY asking exactly one question: a
+    /// second question would go unrecorded here, and another opcode's first
+    /// section is not one — an UPDATE's zone would key its reply as an SOA.
     pub(super) fn of(query: &Message) -> Option<Self> {
-        let question = query.queries.first()?;
+        if query.metadata.op_code != OpCode::Query {
+            return None;
+        }
+        let [question] = query.queries.as_slice() else {
+            return None;
+        };
         Some(Self {
             name: LowerName::new(question.name()),
             query_type: question.query_type(),
@@ -34,12 +45,14 @@ impl CacheKey {
                 .edns
                 .as_ref()
                 .is_some_and(|edns| edns.flags().dnssec_ok),
+            checking_disabled: query.metadata.checking_disabled,
         })
     }
 
     /// A query asking this key's question, as no client did: recursive,
-    /// with EDNS carrying the key's DO bit and a payload size that avoids
-    /// IP fragmentation, so the reply suits any client that shares the key.
+    /// carrying the key's CD bit and, through EDNS, its DO bit and a
+    /// payload size that avoids IP fragmentation, so the reply suits any
+    /// client that shares the key.
     pub(super) fn query(&self) -> Message {
         let mut question = Query::query(Name::from(self.name.clone()), self.query_type);
         question.set_query_class(self.query_class);
@@ -48,6 +61,7 @@ impl CacheKey {
             .set_dnssec_ok(self.dnssec_ok);
         let mut query = Message::query();
         query.metadata.recursion_desired = true;
+        query.metadata.checking_disabled = self.checking_disabled;
         query.queries.push(question);
         query.edns = Some(edns);
         query
@@ -272,7 +286,34 @@ mod tests {
             base
         );
         assert_eq!(key(&with_edns_without_dnssec_ok()), base);
+    }
+
+    /// An unvalidated answer must not reach a client that asked for
+    /// validation, so the two never share an entry.
+    #[test]
+    fn a_checking_disabled_query_keys_apart() {
+        let mut checking_disabled = query("example.com.", RecordType::A);
+        checking_disabled.metadata.checking_disabled = true;
+
+        assert_ne!(
+            CacheKey::of(&checking_disabled),
+            CacheKey::of(&query("example.com.", RecordType::A))
+        );
+    }
+
+    /// The key names one question of a QUERY, so nothing else can have one.
+    #[test]
+    fn only_a_query_asking_one_question_is_keyed() {
+        let mut two_questions = query("example.com.", RecordType::A);
+        two_questions
+            .queries
+            .push(Query::query(name("example.org."), RecordType::A));
+        let mut update = query("example.com.", RecordType::SOA);
+        update.metadata.op_code = OpCode::Update;
+
         assert_eq!(CacheKey::of(&Message::query()), None);
+        assert_eq!(CacheKey::of(&two_questions), None);
+        assert_eq!(CacheKey::of(&update), None);
     }
 
     #[test]
@@ -390,6 +431,7 @@ mod tests {
     fn a_key_asks_its_own_question_again() {
         let mut original = query("ExAmple.com.", RecordType::AAAA);
         original.queries[0].set_query_class(DNSClass::CH);
+        original.metadata.checking_disabled = true;
         let mut edns = Edns::new();
         edns.set_dnssec_ok(true);
         original.edns = Some(edns);
@@ -399,6 +441,7 @@ mod tests {
 
         assert_eq!(CacheKey::of(&asked), Some(cache_key));
         assert!(asked.metadata.recursion_desired);
+        assert!(asked.metadata.checking_disabled);
         assert_eq!(asked.edns.unwrap().max_payload(), UNFRAGMENTED_PAYLOAD);
     }
 }
