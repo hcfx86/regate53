@@ -26,6 +26,10 @@ struct Cli {
     /// Lowest level of log events to print
     #[arg(short, long, value_enum, default_value_t = LogLevel::Info)]
     log_level: LogLevel,
+
+    /// Validate the config file and exit instead of serving
+    #[arg(long)]
+    check_config: bool,
 }
 
 #[tokio::main]
@@ -41,6 +45,11 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Before anything else starts, so a check reads the file and nothing more.
+    if cli.check_config {
+        println!("config file `{}` is valid", cli.config.display());
+        return ExitCode::SUCCESS;
+    }
     let trace_export = match regate53::install_tracing(&config) {
         Ok(trace_export) => trace_export,
         Err(err) => {
