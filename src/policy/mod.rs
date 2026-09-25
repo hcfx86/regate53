@@ -53,6 +53,17 @@ pub(crate) enum Verdict {
     Rewrite(Vec<IpAddr>),
 }
 
+impl Verdict {
+    /// Whether every address in the answer was Cloudflare's. A mixed answer
+    /// isn't, since it passes through like any other name's.
+    pub(crate) fn is_cloudflare(&self) -> bool {
+        match self {
+            Self::NonCloudflare | Self::Mixed => false,
+            Self::Clean | Self::EmptyPool | Self::Strip | Self::Rewrite(_) => true,
+        }
+    }
+}
+
 /// Holds its inputs as trait objects, which keeps `Resolver` free of a type
 /// parameter per input.
 #[derive(Debug)]
@@ -92,13 +103,12 @@ impl Policy {
     }
 
     fn verdict(&self, addresses: &[IpAddr]) -> Verdict {
-        let Some(first) = addresses.first() else {
-            return Verdict::NonCloudflare;
-        };
         let cloudflare_count = addresses
             .iter()
             .filter(|&&addr| self.cloudflare_ranges.contains(addr))
             .count();
+        // An answer with no addresses lands here too: none of them is
+        // Cloudflare's.
         if cloudflare_count == 0 {
             return Verdict::NonCloudflare;
         }
@@ -109,26 +119,27 @@ impl Policy {
             return Verdict::Clean;
         }
 
-        let replacements: Vec<IpAddr> = match first {
-            IpAddr::V4(_) => self
-                .edge_pool
-                .pick_v4(REWRITTEN_ADDRESSES)
-                .into_iter()
-                .map(IpAddr::from)
-                .collect(),
-            IpAddr::V6(_) => self
-                .edge_pool
+        // The first names the family, which they all share.
+        let blocked_ipv6 = matches!(addresses.first(), Some(IpAddr::V6(_)));
+        let replacements: Vec<IpAddr> = if blocked_ipv6 {
+            self.edge_pool
                 .pick_v6(REWRITTEN_ADDRESSES)
                 .into_iter()
                 .map(IpAddr::from)
-                .collect(),
+                .collect()
+        } else {
+            self.edge_pool
+                .pick_v4(REWRITTEN_ADDRESSES)
+                .into_iter()
+                .map(IpAddr::from)
+                .collect()
         };
         if !replacements.is_empty() {
             return Verdict::Rewrite(replacements);
         }
         // Picked rather than counted: with every IPv4 member blocked too,
         // stripping would leave the client nothing at all.
-        if first.is_ipv6() && !self.edge_pool.pick_v4(1).is_empty() {
+        if blocked_ipv6 && !self.edge_pool.pick_v4(1).is_empty() {
             Verdict::Strip
         } else {
             Verdict::EmptyPool
@@ -274,6 +285,23 @@ mod tests {
         let policy = policy_with(pool(&[], &[]));
 
         assert_eq!(policy.decide(&ips(&["2606:4700::2"])), Verdict::EmptyPool);
+    }
+
+    /// What the warm loop refreshes, so a verdict moving sides changes which
+    /// answers stay fresh.
+    #[test]
+    fn every_verdict_on_an_all_cloudflare_answer_is_cloudflares() {
+        for verdict in [
+            Verdict::Clean,
+            Verdict::EmptyPool,
+            Verdict::Strip,
+            Verdict::Rewrite(ips(&POOL_V4)),
+        ] {
+            assert!(verdict.is_cloudflare(), "{verdict:?}");
+        }
+        for verdict in [Verdict::NonCloudflare, Verdict::Mixed] {
+            assert!(!verdict.is_cloudflare(), "{verdict:?}");
+        }
     }
 
     #[test]

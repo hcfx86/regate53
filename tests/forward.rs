@@ -1175,8 +1175,13 @@ async fn fetches_the_published_cloudflare_ranges() {
 /// returning once the ranges have arrived, so an answer inside them is
 /// Cloudflare's and unblocked.
 async fn start_with_real_ranges(upstream_port: u16) -> RunningForwarder {
-    let ranges_url = "https://www.cloudflare.com/ips-v4";
     let dns_addr = local(free_port());
+    // The recorder is shared by every forwarder in the process, so only a URL
+    // of this forwarder's own shows that its ranges, not another's, arrived.
+    let ranges_url = format!(
+        "https://www.cloudflare.com/ips-v4?forwarder={}",
+        dns_addr.port()
+    );
     let metrics_addr = local(free_port());
     let config_text = edited(
         &config_toml(
@@ -1189,7 +1194,7 @@ async fn start_with_real_ranges(upstream_port: u16) -> RunningForwarder {
         &format!(r#"["{ranges_url}"]"#),
     );
     let forwarder = start_with(&config_text, dns_addr, metrics_addr).await;
-    let labels = [("feed", "cloudflare"), ("url", ranges_url)];
+    let labels = [("feed", "cloudflare"), ("url", ranges_url.as_str())];
     scrape_within(&forwarder, Duration::from_secs(30), |scraped| {
         sample(
             scraped,
@@ -1204,10 +1209,10 @@ async fn start_with_real_ranges(upstream_port: u16) -> RunningForwarder {
 
 /// A Cloudflare answer this short-lived is due at once, so the loop's next
 /// tick, within 5s, refreshes it: a second attempt against the test's own
-/// upstream, which no client asked for. Its TTL outlasts a tick with room
-/// to spare, since the pool's client builds can hold up this test's
-/// single-threaded runtime.
-#[tokio::test]
+/// upstream, which no client asked for. Its TTL outlasts a tick, and a
+/// second worker keeps the loop on time while each of the pool's probe
+/// clients blocks its thread loading the system's root certificates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs network"]
 async fn keeps_a_short_lived_cloudflare_answer_warm() {
     let upstream_port = free_port();

@@ -84,6 +84,7 @@ where
         is_warmable: fn(&V) -> bool,
     ) -> Self {
         metrics::describe();
+        metrics::capacities(settings.size, warm_set_size);
         let entries = moka::sync::Cache::builder()
             .max_capacity(capacity(settings.size))
             .expire_after(EntryTtl)
@@ -381,6 +382,22 @@ mod tests {
         assert_eq!(
             value(&recorded, "regate53_cache_evictions_total", None),
             None
+        );
+    }
+
+    #[test]
+    fn reports_both_configured_sizes() {
+        let recorded = recorded(|| {
+            cache_of(1000, 50);
+        });
+
+        assert_eq!(
+            value(&recorded, "regate53_cache_capacity", None),
+            Some(1000.0)
+        );
+        assert_eq!(
+            value(&recorded, "regate53_cache_warm_capacity", None),
+            Some(50.0)
         );
     }
 

@@ -124,9 +124,10 @@ impl CachedReply {
 /// reply would be replayed over TCP too, and a negative answer without an
 /// SOA carries no TTL of its own (RFC 2308 §5).
 ///
-/// That is the lowest TTL of any record, and of any SOA's MINIMUM field,
-/// which bounds a negative answer. A `stripped` answer is negative without
-/// an SOA by construction, and is kept for at most `rewritten_ttl` instead.
+/// That is the lowest TTL of any record and of any authority SOA's MINIMUM,
+/// which therefore caps a positive answer as well as the negative ones the
+/// field bounds in DNS. A `stripped` answer is negative without an SOA by
+/// construction, and is kept for at most `rewritten_ttl` instead.
 pub(super) fn cache_ttl(
     reply: &Message,
     stripped: bool,

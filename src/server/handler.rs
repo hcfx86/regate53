@@ -157,9 +157,9 @@ fn transport(request: &Request) -> Option<Transport> {
     match request.protocol() {
         Protocol::Udp => Some(Transport::Udp),
         Protocol::Tcp | Protocol::Tls | Protocol::Https => Some(Transport::Tcp),
-        other => {
+        _ => {
             // Unreachable while only UDP, TCP, DoT and DoH listeners are registered.
-            warn!(transport = %other, "query arrived over an unsupported protocol");
+            warn!("query arrived over an unsupported protocol");
             None
         }
     }

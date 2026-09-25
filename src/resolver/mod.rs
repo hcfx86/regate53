@@ -231,11 +231,7 @@ impl<F: Forward> Resolver<F> {
                 Requester::WarmLoop => self.policy.decide_uncounted(&addresses),
             };
             stripped = matches!(verdict, Verdict::Strip);
-            // A mixed answer passes through untouched, like any other name's.
-            cloudflare = match verdict {
-                Verdict::NonCloudflare | Verdict::Mixed => false,
-                Verdict::Clean | Verdict::EmptyPool | Verdict::Strip | Verdict::Rewrite(_) => true,
-            };
+            cloudflare = verdict.is_cloudflare();
             rewrite::apply(reply, verdict, self.settings.rewritten_ttl);
         }
 
