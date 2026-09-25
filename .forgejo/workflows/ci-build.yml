@@ -3,19 +3,18 @@
 # edit hcf-workflows for anything that should apply to every hcf-zone
 # project.
 #
-# Branch protection on main requires `pr-check / build (pull_request)`, so a
+# Branch protection on main requires `ci-build / check (pull_request)`, so a
 # PR can't merge unless fmt check, build, lint and tests all pass -- the
 # same four checks .claude/CLAUDE.md requires before a change is done.
-name: pr-check
+name: ci-build
 
 on:
   pull_request:
-    types: [opened, edited, synchronize, reopened]
     branches: [main]
 
 jobs:
   call:
-    uses: hcf-zone/hcf-workflows/.forgejo/workflows/pr-check.yml@v1.3.0
+    uses: hcf-zone/hcf-workflows/.forgejo/workflows/ci-build.yml@v2.0.0
     with:
       runner_label: rust
       install_build_deps_command: |

@@ -1,0 +1,15 @@
+# Thin wrapper around the shared reusable workflow -- see hcf-workflows for
+# the actual logic (identical for every hcf-zone project, no inputs).
+#
+# Branch protection on main requires `ci-title / check (pull_request)`.
+name: ci-title
+
+on:
+  pull_request:
+    # edited: a retitled PR must be rechecked. synchronize: the status is
+    # tied to the head commit, so each push needs its own.
+    types: [opened, edited, synchronize, reopened]
+
+jobs:
+  call:
+    uses: hcf-zone/hcf-workflows/.forgejo/workflows/ci-title.yml@v2.0.0

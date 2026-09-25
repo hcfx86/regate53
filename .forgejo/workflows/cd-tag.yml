@@ -1,6 +1,6 @@
 # Thin wrapper around the shared reusable workflow -- see hcf-workflows for
 # the actual logic (identical for every hcf-zone project, no inputs).
-name: tag-on-merge
+name: cd-tag
 
 on:
   push:
@@ -8,5 +8,5 @@ on:
 
 jobs:
   call:
-    uses: hcf-zone/hcf-workflows/.forgejo/workflows/tag-on-merge.yml@v1.3.0
+    uses: hcf-zone/hcf-workflows/.forgejo/workflows/cd-tag.yml@v2.0.0
     secrets: inherit

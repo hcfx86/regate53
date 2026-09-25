@@ -4,7 +4,8 @@
     "local>hcf-zone/renovate-config"
   ],
   "lockFileMaintenance": {
-    "description": "Only a direct dependency's own bump moves Cargo.lock otherwise, so transitive crates, security fixes included, never update. Automerges like the rest: cargo deny check in pr-check gates it on advisories.",
+    "description": "Only a direct dependency's own bump moves Cargo.lock otherwise, so transitive crates, security fixes included, never update. Automerges like the rest: cargo deny check in ci-build gates it on advisories. Titled fix(deps) so the merge tags a release that ships them.",
+    "semanticCommitType": "fix",
     "enabled": true,
     "automerge": true,
     "schedule": [
@@ -20,6 +21,13 @@
       "minimumReleaseAge": "3 days"
     },
     {
+      "description": "Crates and the Rust toolchain are compiled into the release binary, so their updates are titled fix(deps), not the default chore(deps): cd-tag only tags feat and fix, and an update that never releases never reaches the server. Dev-dependencies get a release too; telling them apart in a grouped PR isn't worth it.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "semanticCommitType": "fix"
+    },
+    {
       "description": "In 0.x a minor is breaking and a patch isn't, so they need separate branches: otherwise a pending 0.x minor hides the patch before it.",
       "matchManagers": [
         "cargo"
@@ -28,7 +36,7 @@
       "separateMinorPatch": true
     },
     {
-      "description": "Non-breaking updates automerge once pr-check passes, weekly: every merge to main tags a release that regate53-deploy ships. Breaking ones (a major, or a 0.x minor) wait for review.",
+      "description": "Non-breaking updates automerge once ci-build passes, weekly. A merge titled fix tags a release that regate53-deploy ships; the rest (workflow pins, say) change nothing that ships. Breaking ones (a major, or a 0.x minor) wait for review.",
       "matchIsBreaking": false,
       "automerge": true,
       "schedule": [
