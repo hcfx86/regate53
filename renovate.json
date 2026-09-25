@@ -1,3 +1,63 @@
 {
-  "$schema": "https://docs.renovatebot.com/renovate-schema.json"
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "packageRules": [
+    {
+      "description": "In 0.x a minor is breaking and a patch isn't, so they need separate branches: otherwise a pending 0.x minor hides the patch before it.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchCurrentVersion": "/^0\\./",
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Non-breaking updates automerge once pr-check passes, weekly: every merge to main tags a release that regate53-deploy ships. Breaking ones (a major, or a 0.x minor) wait for review.",
+      "matchIsBreaking": false,
+      "automerge": true,
+      "schedule": [
+        "before 6am on monday"
+      ]
+    },
+    {
+      "description": "Crates share one PR. A fixed branch topic and strict title keep 0.x patches in it, which separateMinorPatch would otherwise branch and title apart. The toolchain gets its own PR, so new clippy lints failing it don't hold the crates back.",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchIsBreaking": false,
+      "groupName": "non-breaking dependencies",
+      "group": {
+        "branchTopic": "non-breaking-dependencies"
+      },
+      "prTitleStrict": true
+    },
+    {
+      "description": "tracing-opentelemetry builds on one opentelemetry version and implements tracing-subscriber's Layer. It releases a few days after opentelemetry, so the PR fails until it catches up.",
+      "matchPackageNames": [
+        "opentelemetry",
+        "opentelemetry_sdk",
+        "opentelemetry-otlp",
+        "tracing-opentelemetry",
+        "tracing-subscriber"
+      ],
+      "matchIsBreaking": true,
+      "groupName": "opentelemetry and tracing"
+    },
+    {
+      "description": "Our certificate resolver is a rustls trait handed to hickory-server, and hickory-server records into the metrics crate our exporter installs.",
+      "matchPackageNames": [
+        "hickory-net",
+        "hickory-proto",
+        "hickory-server",
+        "rustls",
+        "tokio-rustls",
+        "metrics",
+        "metrics-exporter-prometheus",
+        "metrics-util"
+      ],
+      "matchIsBreaking": true,
+      "groupName": "hickory, rustls and metrics",
+      "prBodyNotes": [
+        "A `metrics` version hickory-server doesn't use still builds, but hickory's metrics silently vanish: check `cargo tree -i metrics` shows one version before merging."
+      ]
+    }
+  ]
 }
