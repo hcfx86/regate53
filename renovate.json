@@ -1,6 +1,24 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "local>hcf-zone/renovate-config"
+  ],
+  "lockFileMaintenance": {
+    "description": "Only a direct dependency's own bump moves Cargo.lock otherwise, so transitive crates, security fixes included, never update. Automerges like the rest: cargo deny check in pr-check gates it on advisories.",
+    "enabled": true,
+    "automerge": true,
+    "schedule": [
+      "before 6am on monday"
+    ]
+  },
   "packageRules": [
+    {
+      "description": "An automerged crate reaches the server with no review: merge tags a release, regate53-deploy automerges it, comin deploys it. Waiting 3 days leaves time for a bad or compromised release to be yanked first.",
+      "matchDatasources": [
+        "crate"
+      ],
+      "minimumReleaseAge": "3 days"
+    },
     {
       "description": "In 0.x a minor is breaking and a patch isn't, so they need separate branches: otherwise a pending 0.x minor hides the patch before it.",
       "matchManagers": [
