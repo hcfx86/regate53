@@ -10,6 +10,7 @@ const POOL_ADDRESSES: &str = "regate53_pool_addresses";
 const POOL_PROBES: &str = "regate53_pool_probes_total";
 const POOL_PROBE_DURATION: &str = "regate53_pool_probe_duration_seconds";
 const POOL_EVICTIONS: &str = "regate53_pool_evictions_total";
+const POOL_IPV6_PREFIXES: &str = "regate53_pool_ipv6_prefixes";
 
 /// The `family` label, also the log field.
 pub(super) const IPV4: &str = "ipv4";
@@ -36,6 +37,11 @@ pub(super) fn describe() {
         Unit::Count,
         "Edge addresses dropped from the pool, by family and cause."
     );
+    describe_gauge!(
+        POOL_IPV6_PREFIXES,
+        Unit::Count,
+        "IPv6 /48s the last round drew candidates from."
+    );
 }
 
 #[expect(
@@ -44,6 +50,14 @@ pub(super) fn describe() {
 )]
 pub(super) fn addresses(family: &'static str, address_count: usize) {
     gauge!(POOL_ADDRESSES, "family" => family).set(address_count as f64);
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "exact up to 2^53 prefixes, far past the cap"
+)]
+pub(super) fn ipv6_prefixes(prefix_count: usize) {
+    gauge!(POOL_IPV6_PREFIXES).set(prefix_count as f64);
 }
 
 pub(super) fn probe(family: &'static str, outcome: ProbeOutcome, elapsed: Duration) {

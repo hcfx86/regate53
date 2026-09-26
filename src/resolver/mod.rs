@@ -309,6 +309,8 @@ mod tests {
         fn pick_v6(&self, _count: usize) -> Vec<Ipv6Addr> {
             Vec::new()
         }
+
+        fn observe_v6(&self, _addr: Ipv6Addr) {}
     }
 
     pub(super) fn resolver_with<F: Forward>(forwarder: F) -> Resolver<F> {

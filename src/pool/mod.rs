@@ -2,6 +2,7 @@
 //! unrestricted.
 
 mod metrics;
+mod prefixes;
 
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -20,6 +21,7 @@ use crate::blocklist::Blocklist;
 use crate::cloudflare::CloudflareRanges;
 use crate::error::ErrorChain;
 use crate::http::{self, HttpError, ProbeHost};
+use prefixes::{ServingPrefix, SightedPrefixes};
 
 const HTTPS_PORT: u16 = 443;
 
@@ -53,9 +55,10 @@ pub(crate) struct Settings {
     pub(crate) probe_timeout: Duration,
 }
 
-/// Empty until Cloudflare's ranges arrive and a probe succeeds, and a
-/// family stays empty on a host that can't reach it. Clones share the
-/// members and the pick rotation.
+/// Empty until Cloudflare's ranges arrive and a probe succeeds, IPv6 also
+/// until a query is answered with a Cloudflare IPv6 address, and a family
+/// stays empty on a host that can't reach it. Clones share the members, the
+/// pick rotation and the IPv6 prefixes seen.
 #[derive(Debug, Clone)]
 pub(crate) struct EdgePool {
     size: NonZeroUsize,
@@ -66,6 +69,7 @@ pub(crate) struct EdgePool {
     blocklist: Blocklist,
     v4: Arc<Family<Ipv4Addr>>,
     v6: Arc<Family<Ipv6Addr>>,
+    sighted_v6_prefixes: Arc<SightedPrefixes>,
 }
 
 /// One address family's members, each distinct.
@@ -152,6 +156,7 @@ impl EdgePool {
         metrics::describe();
         metrics::addresses(metrics::IPV4, 0);
         metrics::addresses(metrics::IPV6, 0);
+        metrics::ipv6_prefixes(0);
         Self {
             size: settings.size,
             refresh: settings.refresh,
@@ -161,7 +166,15 @@ impl EdgePool {
             blocklist,
             v4: Arc::new(Family::new(metrics::IPV4)),
             v6: Arc::new(Family::new(metrics::IPV6)),
+            sighted_v6_prefixes: Arc::default(),
         }
+    }
+
+    /// Notes the /48 around a Cloudflare IPv6 address a query was answered
+    /// with, blocked or not: the next round draws IPv6 candidates inside the
+    /// /48s noted since the last one.
+    pub(crate) fn observe_v6(&self, addr: Ipv6Addr) {
+        self.sighted_v6_prefixes.record(addr);
     }
 
     /// Up to `count` distinct IPv4 members, starting further along the pool
@@ -192,12 +205,28 @@ impl EdgePool {
     }
 
     async fn maintain(&self) {
+        let v6_prefixes = self.v6_prefixes();
         tokio::join!(
             self.maintain_pool_family(&self.v4, |count| self.cloudflare_ranges.sample_v4(count))
                 .instrument(family_span(&self.v4)),
-            self.maintain_pool_family(&self.v6, |count| self.cloudflare_ranges.sample_v6(count))
+            self.maintain_pool_family(&self.v6, |count| prefixes::sample(&v6_prefixes, count))
                 .instrument(family_span(&self.v6)),
         );
+    }
+
+    /// The prefixes seen since the last round, plus the members' own, so a
+    /// spell without IPv6 answers doesn't stop the family refilling. Each
+    /// once.
+    fn v6_prefixes(&self) -> Vec<ServingPrefix> {
+        let mut v6_prefixes = self.sighted_v6_prefixes.take();
+        for &member in self.v6.members.load().iter() {
+            let member_prefix = ServingPrefix::of(member);
+            if !v6_prefixes.contains(&member_prefix) {
+                v6_prefixes.push(member_prefix);
+            }
+        }
+        metrics::ipv6_prefixes(v6_prefixes.len());
+        v6_prefixes
     }
 
     /// Evicts members now blocked, unreachable or restricted, then refills
@@ -721,6 +750,72 @@ mod tests {
             ),
             Some(f64::from(probes))
         );
+    }
+
+    /// `policy` observes through one clone while the maintenance task runs
+    /// the round through another.
+    #[test]
+    fn a_round_takes_the_ipv6_prefixes_seen_and_the_members_own() {
+        let edge_pool = edge_pool(8);
+        let policy_clone = edge_pool.clone();
+        let v6 = |addr: &str| addr.parse::<Ipv6Addr>().unwrap();
+        let prefix = |addr| ServingPrefix::of(v6(addr));
+        edge_pool.v6.members.store(Arc::new(vec![
+            v6("2606:4700::6810:85e5"),
+            v6("2606:4700:20::5"),
+        ]));
+        for addr in [
+            "2606:4700:20::681a:910",
+            "2a06:98c1:3120::5",
+            "2606:4700:20::1",
+        ] {
+            policy_clone.observe_v6(v6(addr));
+        }
+
+        let prefixes_gauge = |recorded: &[(CompositeKey, DebugValue)]| {
+            value(recorded, "regate53_pool_ipv6_prefixes", &[])
+        };
+        let mut first_round = Vec::new();
+        let recorded_first = recorded(|| first_round = edge_pool.v6_prefixes());
+        let mut second_round = Vec::new();
+        let recorded_second = recorded(|| second_round = edge_pool.v6_prefixes());
+
+        assert_eq!(
+            first_round,
+            [
+                prefix("2606:4700:20::"),
+                prefix("2a06:98c1:3120::"),
+                prefix("2606:4700::")
+            ]
+        );
+        assert_eq!(prefixes_gauge(&recorded_first), Some(3.0));
+        assert_eq!(
+            second_round,
+            [prefix("2606:4700::"), prefix("2606:4700:20::")]
+        );
+        assert_eq!(prefixes_gauge(&recorded_second), Some(2.0));
+    }
+
+    /// Candidates go to the documentation prefix, where nothing answers.
+    #[test]
+    fn ipv6_candidates_are_drawn_only_from_prefixes_seen() {
+        let edge_pool = edge_pool(1);
+        let runtime = runtime();
+        let ipv6_unreachable = |recorded: &[(CompositeKey, DebugValue)]| {
+            value(
+                recorded,
+                "regate53_pool_probes_total",
+                &[("family", "ipv6"), ("outcome", "unreachable")],
+            )
+        };
+
+        edge_pool.observe_v6("2001:db8::1".parse().unwrap());
+        let recorded_seen = recorded(|| runtime.block_on(edge_pool.maintain()));
+        let recorded_unseen = recorded(|| runtime.block_on(edge_pool.maintain()));
+
+        let batches = u32::try_from(CANDIDATES_PER_MISSING * MAX_REFILL_BATCHES).unwrap();
+        assert_eq!(ipv6_unreachable(&recorded_seen), Some(f64::from(batches)));
+        assert_eq!(ipv6_unreachable(&recorded_unseen), None);
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ mod error;
 mod metrics;
 mod parse;
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,12 +83,13 @@ impl CloudflareRanges {
     /// likely whatever its size, repeats possible. Empty while there are no
     /// IPv4 ranges.
     pub(crate) fn sample_v4(&self, count: usize) -> Vec<Ipv4Addr> {
-        sample(&self.ranges.load().v4, count, random_v4_in)
-    }
-
-    /// As `sample_v4`, inside the IPv6 ranges.
-    pub(crate) fn sample_v6(&self, count: usize) -> Vec<Ipv6Addr> {
-        sample(&self.ranges.load().v6, count, random_v6_in)
+        let ranges = &self.ranges.load().v4;
+        if ranges.is_empty() {
+            return Vec::new();
+        }
+        (0..count)
+            .map(|_| random_v4_in(ranges[rand::random_range(..ranges.len())]))
+            .collect()
     }
 
     /// Fetches every feed immediately, then again every `refresh`. Never
@@ -184,29 +185,10 @@ fn refresh_span() -> Span {
     info_span!("refresh_cloudflare_ranges", sampling.priority = 1)
 }
 
-fn sample<Range: Copy, Addr>(
-    ranges: &[Range],
-    count: usize,
-    random_addr_in: fn(Range) -> Addr,
-) -> Vec<Addr> {
-    if ranges.is_empty() {
-        return Vec::new();
-    }
-    (0..count)
-        .map(|_| random_addr_in(ranges[rand::random_range(..ranges.len())]))
-        .collect()
-}
-
 /// A uniform pick among the range's addresses, without enumerating them.
 fn random_v4_in(range: Ipv4Net) -> Ipv4Addr {
     let host_bits = rand::random::<u32>() & u32::from(range.hostmask());
     Ipv4Addr::from(u32::from(range.network()) | host_bits)
-}
-
-/// As `random_v4_in`.
-fn random_v6_in(range: Ipv6Net) -> Ipv6Addr {
-    let host_bits = rand::random::<u128>() & u128::from(range.hostmask());
-    Ipv6Addr::from(u128::from(range.network()) | host_bits)
 }
 
 #[cfg(test)]
@@ -287,7 +269,6 @@ mod tests {
 
         assert!(!cloudflare_ranges.contains(addr("104.16.0.1")));
         assert!(cloudflare_ranges.sample_v4(4).is_empty());
-        assert!(cloudflare_ranges.sample_v6(4).is_empty());
     }
 
     #[test]
@@ -403,39 +384,32 @@ mod tests {
             .collect()
     }
 
+    /// IPv6 ranges published beside them are never drawn from.
     #[test]
-    fn samples_each_family_inside_its_own_ranges() {
+    fn samples_inside_the_ipv4_ranges_only() {
         let cloudflare_ranges = cloudflare_ranges(&[IPS_V4]);
         let v4_ranges = [net("104.16.0.0/12"), net("172.64.0.0/13")];
         let v6_ranges = [net("2606:4700::/32"), net("2803:f800::/32")];
         let all_ranges = [v4_ranges, v6_ranges].concat();
         cloudflare_ranges.publish(&mut [None], vec![Ok(all_ranges)]);
 
-        let sampled_v4: Vec<IpAddr> = cloudflare_ranges
+        let sampled: Vec<IpAddr> = cloudflare_ranges
             .sample_v4(200)
             .into_iter()
             .map(IpAddr::V4)
             .collect();
-        let sampled_v6: Vec<IpAddr> = cloudflare_ranges
-            .sample_v6(200)
-            .into_iter()
-            .map(IpAddr::V6)
-            .collect();
 
-        assert_eq!(sampled_v4.len(), 200);
-        assert_eq!(sampled_v6.len(), 200);
-        let every_range = |ranges: &[IpNet]| ranges.iter().copied().map(Some).collect();
-        assert_eq!(ranges_hit(&sampled_v4, &v4_ranges), every_range(&v4_ranges));
-        assert_eq!(ranges_hit(&sampled_v6, &v6_ranges), every_range(&v6_ranges));
+        assert_eq!(sampled.len(), 200);
+        let every_range = v4_ranges.iter().copied().map(Some).collect();
+        assert_eq!(ranges_hit(&sampled, &v4_ranges), every_range);
     }
 
     #[test]
-    fn a_family_without_ranges_samples_nothing() {
+    fn no_ipv4_ranges_sample_nothing() {
         let cloudflare_ranges = cloudflare_ranges(&[IPS_V4]);
-        cloudflare_ranges.publish(&mut [None], vec![Ok(vec![net("104.16.0.0/12")])]);
+        cloudflare_ranges.publish(&mut [None], vec![Ok(vec![net("2606:4700::/32")])]);
 
-        assert_eq!(cloudflare_ranges.sample_v4(4).len(), 4);
-        assert!(cloudflare_ranges.sample_v6(4).is_empty());
+        assert!(cloudflare_ranges.sample_v4(4).is_empty());
     }
 
     #[test]
@@ -452,10 +426,6 @@ mod tests {
         assert_eq!(
             random_v4_in("1.2.3.4/32".parse().unwrap()),
             Ipv4Addr::new(1, 2, 3, 4)
-        );
-        assert_eq!(
-            random_v6_in("2606::1/128".parse().unwrap()),
-            "2606::1".parse::<Ipv6Addr>().unwrap()
         );
     }
 

@@ -28,6 +28,10 @@ pub(crate) trait Replacements: Debug + Send + Sync {
 
     /// As `pick_v4`, for IPv6.
     fn pick_v6(&self, count: usize) -> Vec<Ipv6Addr>;
+
+    /// Learns from a Cloudflare IPv6 address an answer holds, blocked or
+    /// not, where IPv6 replacements are to be found.
+    fn observe_v6(&self, addr: Ipv6Addr);
 }
 
 /// What to answer in place of an answer's addresses.
@@ -103,10 +107,15 @@ impl Policy {
     }
 
     fn verdict(&self, addresses: &[IpAddr]) -> Verdict {
-        let cloudflare_count = addresses
-            .iter()
-            .filter(|&&addr| self.cloudflare_ranges.contains(addr))
-            .count();
+        let mut cloudflare_count = 0;
+        for &addr in addresses {
+            if self.cloudflare_ranges.contains(addr) {
+                cloudflare_count += 1;
+                if let IpAddr::V6(addr) = addr {
+                    self.edge_pool.observe_v6(addr);
+                }
+            }
+        }
         // An answer with no addresses lands here too: none of them is
         // Cloudflare's.
         if cloudflare_count == 0 {
@@ -150,6 +159,7 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
 
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
@@ -164,11 +174,13 @@ mod tests {
         }
     }
 
-    /// Hands out its members in order, without rotating.
+    /// Hands out its members in order, without rotating, and keeps what it
+    /// is shown where a test can read it.
     #[derive(Debug)]
     struct Pool {
         v4: Vec<Ipv4Addr>,
         v6: Vec<Ipv6Addr>,
+        observed_v6: Arc<Mutex<Vec<Ipv6Addr>>>,
     }
 
     impl Replacements for Pool {
@@ -178,6 +190,10 @@ mod tests {
 
         fn pick_v6(&self, count: usize) -> Vec<Ipv6Addr> {
             self.v6.iter().copied().take(count).collect()
+        }
+
+        fn observe_v6(&self, addr: Ipv6Addr) {
+            self.observed_v6.lock().unwrap().push(addr);
         }
     }
 
@@ -193,6 +209,7 @@ mod tests {
         Pool {
             v4: v4.iter().map(|addr| addr.parse().unwrap()).collect(),
             v6: v6.iter().map(|addr| addr.parse().unwrap()).collect(),
+            observed_v6: Arc::default(),
         }
     }
 
@@ -285,6 +302,29 @@ mod tests {
         let policy = policy_with(pool(&[], &[]));
 
         assert_eq!(policy.decide(&ips(&["2606:4700::2"])), Verdict::EmptyPool);
+    }
+
+    /// Blocked, clean, in a mixed answer or decided for the warm loop.
+    #[test]
+    fn the_pool_observes_every_cloudflare_ipv6_address() {
+        let edge_pool = pool(&POOL_V4, &POOL_V6);
+        let observed_v6 = Arc::clone(&edge_pool.observed_v6);
+        let policy = policy_with(edge_pool);
+
+        policy.decide(&ips(&["2606:4700::1", "2606:4700::2"]));
+        policy.decide(&ips(&["2001:db8::1", "2606:4700::2"]));
+        policy.decide(&ips(&["104.16.0.1", "104.16.0.2"]));
+        policy.decide_uncounted(&ips(&["2606:4700::1"]));
+
+        let expected: Vec<Ipv6Addr> = [
+            "2606:4700::1",
+            "2606:4700::2",
+            "2606:4700::2",
+            "2606:4700::1",
+        ]
+        .map(|addr| addr.parse().unwrap())
+        .to_vec();
+        assert_eq!(*observed_v6.lock().unwrap(), expected);
     }
 
     /// What the warm loop refreshes, so a verdict moving sides changes which

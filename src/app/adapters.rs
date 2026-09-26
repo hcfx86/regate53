@@ -49,4 +49,8 @@ impl Replacements for EdgePool {
     fn pick_v6(&self, count: usize) -> Vec<Ipv6Addr> {
         EdgePool::pick_v6(self, count)
     }
+
+    fn observe_v6(&self, addr: Ipv6Addr) {
+        EdgePool::observe_v6(self, addr);
+    }
 }
