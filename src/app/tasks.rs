@@ -39,8 +39,12 @@ impl Tasks {
             return pending().await;
         };
         match joined {
-            // The task's own error already names it.
-            Ok((_, Err(err))) => err,
+            // The task's own error already names it, so only the map entry
+            // goes, leaving the names those of the tasks still running.
+            Ok((id, Err(err))) => {
+                self.task_names.remove(&id);
+                err
+            }
             Ok((id, Ok(()))) => ErrorKind::TaskExited {
                 task: self.take_name(id),
             }
@@ -88,3 +92,7 @@ impl Tasks {
             .unwrap_or_else(|| "unknown".to_owned())
     }
 }
+
+#[cfg(test)]
+#[path = "tests/tasks.rs"]
+mod tests;
