@@ -1,6 +1,7 @@
 use metrics::{Unit, counter, describe_counter};
 
 use super::coalesce::Waited;
+use super::warm::RefreshOutcome;
 
 const WARM_REFRESHES: &str = "regate53_warm_refreshes_total";
 const COALESCED_QUERIES: &str = "regate53_coalesced_queries_total";
@@ -18,10 +19,16 @@ pub(super) fn describe() {
     );
 }
 
-/// `stored` is whether the refresh left a fresh entry behind.
-pub(super) fn warm_refresh(stored: bool) {
-    let outcome = if stored { "ok" } else { "error" };
-    counter!(WARM_REFRESHES, "outcome" => outcome).increment(1);
+pub(super) fn warm_refresh(outcome: RefreshOutcome) {
+    counter!(WARM_REFRESHES, "outcome" => refresh_outcome_label(outcome)).increment(1);
+}
+
+fn refresh_outcome_label(outcome: RefreshOutcome) -> &'static str {
+    match outcome {
+        RefreshOutcome::Stored => "ok",
+        RefreshOutcome::Failed => "failed",
+        RefreshOutcome::Uncacheable => "uncacheable",
+    }
 }
 
 pub(super) fn waited(waited: Waited) {
