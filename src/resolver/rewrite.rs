@@ -96,7 +96,7 @@ pub(super) fn apply(reply: &mut Message, verdict: Verdict, rewritten_ttl: Durati
 /// followed through the CNAMEs in `reply`'s answer section. Bounded by that
 /// section's length, so a chain pointing back on itself still ends.
 fn chain_end(reply: &Message) -> Option<Name> {
-    let mut owner = reply.queries.first()?.name().clone();
+    let mut owner = reply.queries.first()?.name.clone();
     for _ in 0..reply.answers.len() {
         let target = reply.answers.iter().find_map(|record| match &record.data {
             RData::CNAME(target) if record.name == owner => Some(target.0.clone()),
@@ -112,7 +112,7 @@ fn chain_end(reply: &Message) -> Option<Name> {
 
 /// The question's type, if it is one whose answers are rewritten.
 fn address_type(reply: &Message) -> Option<RecordType> {
-    let query_type = reply.queries.first()?.query_type();
+    let query_type = reply.queries.first()?.query_type;
     matches!(query_type, RecordType::A | RecordType::AAAA).then_some(query_type)
 }
 

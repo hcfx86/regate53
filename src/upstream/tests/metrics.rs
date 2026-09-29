@@ -39,7 +39,7 @@ fn timeouts_are_recognized_on_every_transport() {
 fn other_failures_are_errors() {
     let err = UpstreamError::Query {
         server: SERVER,
-        source: NetError::Message("connection reset"),
+        source: NetError::Message("connection reset".into()),
     };
     assert_eq!(outcome(&Err(err)), "error");
 }

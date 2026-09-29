@@ -38,9 +38,9 @@ impl CacheKey {
             return None;
         };
         Some(Self {
-            name: LowerName::new(question.name()),
-            query_type: question.query_type(),
-            query_class: question.query_class(),
+            name: LowerName::new(&question.name),
+            query_type: question.query_type,
+            query_class: question.query_class,
             dnssec_ok: query
                 .edns
                 .as_ref()
@@ -54,7 +54,7 @@ impl CacheKey {
     /// payload size that avoids IP fragmentation, so the reply suits any
     /// client that shares the key.
     pub(super) fn query(&self) -> Message {
-        let mut question = Query::query(Name::from(self.name.clone()), self.query_type);
+        let mut question = Query::new(Name::from(self.name.clone()), self.query_type);
         question.set_query_class(self.query_class);
         let mut edns = Edns::new();
         edns.set_max_payload(UNFRAGMENTED_PAYLOAD)
@@ -174,7 +174,7 @@ fn answers_the_question(reply: &Message) -> bool {
         reply
             .answers
             .iter()
-            .any(|record| record.record_type() == question.query_type())
+            .any(|record| record.record_type() == question.query_type)
     })
 }
 

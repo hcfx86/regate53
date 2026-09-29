@@ -194,7 +194,7 @@ pub(crate) fn query(id: u16, name: &str) -> Message {
     message.metadata.recursion_desired = true;
     message
         .queries
-        .push(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+        .push(Query::new(Name::from_ascii(name).unwrap(), RecordType::A));
     message
 }
 

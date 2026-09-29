@@ -87,7 +87,7 @@ fn query_of_type(id: u16, name: &str, query_type: RecordType) -> Message {
     message.metadata.recursion_desired = true;
     message
         .queries
-        .push(Query::query(Name::from_ascii(name).unwrap(), query_type));
+        .push(Query::new(Name::from_ascii(name).unwrap(), query_type));
     message
 }
 

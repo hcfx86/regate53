@@ -178,6 +178,7 @@ impl Upstream {
             server,
             bind_any,
             self.timeout,
+            self.timeout,
             hickory_default_limit,
             self.runtime_provider.clone(),
         )

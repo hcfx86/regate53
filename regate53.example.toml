@@ -24,7 +24,7 @@ tcp_idle_timeout = "5s"
 #
 # [server.doh]
 # listen = ["0.0.0.0:443", "[::]:443"]
-# # Where clients POST queries. GET isn't served.
+# # Where clients send queries, by GET or POST.
 # path = "/dns-query"
 
 [upstream]

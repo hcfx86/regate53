@@ -10,7 +10,7 @@ fn name(name: &str) -> Name {
 
 fn query(qname: &str, query_type: RecordType) -> Message {
     let mut query = Message::query();
-    query.queries.push(Query::query(name(qname), query_type));
+    query.queries.push(Query::new(name(qname), query_type));
     query
 }
 
@@ -106,7 +106,7 @@ fn only_a_query_asking_one_question_is_keyed() {
     let mut two_questions = query("example.com.", RecordType::A);
     two_questions
         .queries
-        .push(Query::query(name("example.org."), RecordType::A));
+        .push(Query::new(name("example.org."), RecordType::A));
     let mut update = query("example.com.", RecordType::SOA);
     update.metadata.op_code = OpCode::Update;
 

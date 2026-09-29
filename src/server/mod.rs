@@ -262,14 +262,21 @@ impl<F: Forward> Listener<F> {
                 listener,
                 idle_timeout,
             } => {
-                hickory_server.register_listener(listener, idle_timeout, TCP_RESPONSE_QUEUE);
+                hickory_server.register_listener(listener, Some(idle_timeout), TCP_RESPONSE_QUEUE);
                 Ok(())
             }
+            // `tcp_idle_timeout` bounds every phase hickory times separately:
+            // the handshake, each wait for the next query and reading one.
             BoundSocket::Dot {
                 listener,
                 idle_timeout,
                 certificate_resolver,
-            } => hickory_server.register_tls_listener(listener, idle_timeout, certificate_resolver),
+            } => hickory_server.register_tls_listener(
+                listener,
+                Some(idle_timeout),
+                Some(idle_timeout),
+                certificate_resolver,
+            ),
             // No host name: the certificate already names the server, and
             // checking it again would refuse clients that reach it by address.
             BoundSocket::Doh {
@@ -279,7 +286,9 @@ impl<F: Forward> Listener<F> {
                 path,
             } => hickory_server.register_https_listener(
                 listener,
-                idle_timeout,
+                Some(idle_timeout),
+                Some(idle_timeout),
+                Some(idle_timeout),
                 certificate_resolver,
                 None,
                 path,

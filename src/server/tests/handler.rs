@@ -15,8 +15,7 @@ fn stream_transports_forward_over_tcp() {
         (Protocol::Tls, Transport::Tcp),
         (Protocol::Https, Transport::Tcp),
     ] {
-        let query = Message::query().to_vec().unwrap();
-        let request = Request::from_bytes(query, CLIENT, protocol).unwrap();
+        let request = request_over(protocol, None);
 
         assert_eq!(transport(&request), Some(expected), "{protocol}");
     }
@@ -24,16 +23,20 @@ fn stream_transports_forward_over_tcp() {
 
 /// Round-tripped through the wire, so the OPT record is parsed the way a
 /// real query's is.
-fn request_advertising(max_payload: Option<u16>) -> Request {
+fn request_over(protocol: Protocol, max_payload: Option<u16>) -> Request {
     let mut query = Message::query();
-    query.queries.push(Query::query(
+    query.queries.push(Query::new(
         Name::from_ascii("example.com.").unwrap(),
         RecordType::A,
     ));
     if let Some(max_payload) = max_payload {
         query.set_edns(edns(max_payload));
     }
-    Request::from_bytes(query.to_vec().unwrap(), CLIENT, Protocol::Udp).unwrap()
+    Request::from_bytes(query.to_vec().unwrap(), CLIENT, protocol).unwrap()
+}
+
+fn request_advertising(max_payload: Option<u16>) -> Request {
+    request_over(Protocol::Udp, max_payload)
 }
 
 fn answer_advertising(max_payload: u16) -> Message {

@@ -11,7 +11,8 @@ mod common;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{MessageType, ResponseCode};
+use hickory_proto::op::{Edns, MessageType, ResponseCode};
+use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use regate53::Config;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UdpSocket};
@@ -70,6 +71,34 @@ async fn answers_over_dot_and_doh() {
         assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
         assert_eq!(reply.answers.len(), 40);
         assert!(!reply.metadata.truncation);
+    }
+
+    encrypted_forwarder.forwarder.stop().await;
+    stub_upstream.abort();
+}
+
+/// hickory's `DoH` client asks by GET unless the query outgrows the URI length
+/// it allows, as the padded one does, and then POSTs it.
+#[tokio::test]
+async fn answers_doh_by_get_and_post() {
+    let upstream_port = free_port();
+    let stub_upstream = spawn_stub_upstream(upstream_port);
+    let encrypted_forwarder = start_encrypted(&servers(&[upstream_port])).await;
+
+    let by_get = query(1, SMALL);
+    let mut by_post = query(2, SMALL);
+    let mut padding = Edns::new();
+    padding.options_mut().insert(EdnsOption::Unknown(
+        u16::from(EdnsCode::Padding),
+        vec![0; 3000],
+    ));
+    by_post.set_edns(padding);
+
+    for request in [by_get, by_post] {
+        let reply = ask_doh(encrypted_forwarder.https_addr, &request).await;
+
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(reply.answers.len(), 1);
     }
 
     encrypted_forwarder.forwarder.stop().await;

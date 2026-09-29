@@ -40,7 +40,7 @@ fn rrsig(owner: &str) -> Record {
 fn reply(query_type: RecordType, answers: Vec<Record>) -> Message {
     let mut reply = Message::query();
     reply.metadata.message_type = MessageType::Response;
-    reply.queries.push(Query::query(name(ALIAS), query_type));
+    reply.queries.push(Query::new(name(ALIAS), query_type));
     reply.answers = answers;
     reply
 }

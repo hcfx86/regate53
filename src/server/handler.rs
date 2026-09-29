@@ -111,7 +111,7 @@ impl<F: Forward> RequestHandler for Handler<F> {
         &self,
         request: &Request,
         response_handle: R,
-    ) -> ResponseInfo {
+    ) {
         async {
             let started = Instant::now();
             let (response_info, delivery) = self.answer(request, response_handle).await;
@@ -128,10 +128,9 @@ impl<F: Forward> RequestHandler for Handler<F> {
                 ?elapsed,
                 "answered query"
             );
-            response_info
         }
         .instrument(query_span(request))
-        .await
+        .await;
     }
 }
 
@@ -168,14 +167,13 @@ fn transport(request: &Request) -> Option<Transport> {
 /// Every event logged while answering carries the query, upstream warnings
 /// included.
 fn query_span(request: &Request) -> Span {
-    let question = request.queries.queries().first();
     info_span!(
         "handle_query",
         client = %request.src(),
         transport = %request.protocol(),
         id = request.metadata.id,
-        name = question.map(|question| tracing::field::display(question.name())),
-        qtype = question.map(|question| tracing::field::display(question.query_type())),
+        name = %request.queries.name(),
+        qtype = %request.queries.query_type(),
     )
 }
 
