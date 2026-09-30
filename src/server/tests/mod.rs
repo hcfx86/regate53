@@ -64,6 +64,7 @@ fn settings(addr: SocketAddr) -> Settings {
     Settings {
         listen: vec![addr],
         tcp_idle_timeout: Duration::from_secs(5),
+        udp_payload_max: 1232,
         encrypted: None,
     }
 }
@@ -94,7 +95,7 @@ async fn a_udp_address_in_use_fails_to_bind() {
     let taken = StdUdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap();
 
-    let Err(err) = bind(settings(addr), resolver()) else {
+    let Err(err) = bind(settings(addr), resolver(), None) else {
         panic!("binding a taken UDP address should fail");
     };
     assert!(matches!(err, ServerError::BindUdp { addr: failed, .. } if failed == addr));
@@ -106,7 +107,7 @@ async fn a_tcp_address_in_use_fails_to_bind() {
     let taken = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap();
 
-    let Err(err) = bind(settings(addr), resolver()) else {
+    let Err(err) = bind(settings(addr), resolver(), None) else {
         panic!("binding a taken TCP address should fail");
     };
     assert!(matches!(
@@ -120,7 +121,7 @@ async fn a_dot_address_in_use_fails_to_bind() {
     let taken = StdTcpListener::bind("127.0.0.1:0").unwrap();
     let addr = taken.local_addr().unwrap();
 
-    let Err(err) = bind(dot_settings(addr), resolver()) else {
+    let Err(err) = bind(dot_settings(addr), resolver(), None) else {
         panic!("binding a taken DoT address should fail");
     };
     assert!(matches!(
@@ -136,7 +137,7 @@ async fn a_bad_certificate_fails_to_bind() {
         encrypted.tls.private_key = fixture("localhost-b.key");
     }
 
-    let Err(err) = bind(settings, resolver()) else {
+    let Err(err) = bind(settings, resolver(), None) else {
         panic!("a key that isn't the certificate's should fail");
     };
     assert!(matches!(err, ServerError::UnusableKey { .. }));
@@ -152,7 +153,7 @@ async fn encrypted_listeners_share_one_certificate_reloader() {
         });
     }
 
-    let bound_listeners = bind(settings, resolver()).unwrap();
+    let bound_listeners = bind(settings, resolver(), None).unwrap();
 
     let transports: Vec<&str> = bound_listeners
         .listeners
@@ -165,7 +166,7 @@ async fn encrypted_listeners_share_one_certificate_reloader() {
 
 #[tokio::test]
 async fn plain_dns_alone_loads_no_certificate() {
-    let bound_listeners = bind(settings("127.0.0.1:0".parse().unwrap()), resolver()).unwrap();
+    let bound_listeners = bind(settings("127.0.0.1:0".parse().unwrap()), resolver(), None).unwrap();
 
     assert!(bound_listeners.certificate_reloader.is_none());
 }

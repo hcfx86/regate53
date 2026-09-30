@@ -10,7 +10,7 @@ use super::whole_seconds;
 
 /// The EDNS payload size DNS Flag Day 2020 settled on, which fits the
 /// common Ethernet MTU without fragmenting.
-const UNFRAGMENTED_PAYLOAD: u16 = 1232;
+pub(super) const UNFRAGMENTED_PAYLOAD: u16 = 1232;
 
 /// Queries share a reply only when they ask the same question, case aside,
 /// with the same interest in DNSSEC records and the same demand for

@@ -5,12 +5,15 @@ use std::time::Instant;
 use hickory_net::runtime::Time;
 use hickory_net::xfer::Protocol;
 use hickory_proto::op::{Edns, Header, HeaderCounts, Message, Metadata, ResponseCode};
+use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
 use hickory_server::zone_handler::MessageResponseBuilder;
 use tracing::{Instrument, Span, debug, info_span, trace, warn};
 
 use super::metrics;
+use crate::cookies::{ClientCookie, CookieKeeper};
 use crate::error::ErrorChain;
+use crate::ratelimit::{Decision, RateLimiter, ReplyKind};
 use crate::resolver::{Forward, Resolver, Transport};
 
 /// Whether a reply reached the client. A reply that couldn't be sent is still
@@ -19,6 +22,8 @@ use crate::resolver::{Forward, Resolver, Transport};
 pub(super) enum Delivery {
     Sent,
     Unsent,
+    /// Withheld by the rate limit, which nothing else would record.
+    Dropped,
 }
 
 /// Answers hickory's requests out of the [`Resolver`], which every listener
@@ -26,21 +31,40 @@ pub(super) enum Delivery {
 #[derive(Debug)]
 pub(super) struct Handler<F> {
     resolver: Arc<Resolver<F>>,
+    udp_payload_max: u16,
+    /// `None` while `[ratelimit]` is unconfigured, which serves every client
+    /// whatever it asks for.
+    rate_limiter: Option<Arc<RateLimiter>>,
+    /// Shared by every listener, so a cookie issued over one socket is
+    /// honoured on the others.
+    cookies: CookieKeeper,
 }
 
-// Not derived, which would demand `F: Clone` when only the `Arc` is cloned.
+// Not derived, which would demand `F: Clone` when only the `Arc`s are cloned.
 impl<F> Clone for Handler<F> {
     fn clone(&self) -> Self {
         Self {
             resolver: Arc::clone(&self.resolver),
+            udp_payload_max: self.udp_payload_max,
+            rate_limiter: self.rate_limiter.clone(),
+            cookies: self.cookies.clone(),
         }
     }
 }
 
 impl<F: Forward> Handler<F> {
-    pub(super) fn new(resolver: Arc<Resolver<F>>) -> Self {
+    pub(super) fn new(
+        resolver: Arc<Resolver<F>>,
+        udp_payload_max: u16,
+        rate_limiter: Option<Arc<RateLimiter>>,
+    ) -> Self {
         metrics::describe();
-        Self { resolver }
+        Self {
+            resolver,
+            udp_payload_max,
+            rate_limiter,
+            cookies: CookieKeeper::default(),
+        }
     }
 
     async fn answer<R: ResponseHandler>(
@@ -51,6 +75,14 @@ impl<F: Forward> Handler<F> {
         let Some(transport) = transport(request) else {
             return send_error(request, ResponseCode::NotImp, response_handle).await;
         };
+
+        let client = request.src().ip();
+        let client_cookie = self.cookies.inspect(request_cookie(request), client);
+        if let ClientCookie::Malformed = client_cookie {
+            // RFC 7873 §5.2.2: a COOKIE option of any other length.
+            trace!("cookie option of an invalid length");
+            return send_error(request, ResponseCode::FormErr, response_handle).await;
+        }
 
         // Parsed again because forwarding needs a `Message`, and hickory only
         // exposes its own `MessageRequest`.
@@ -71,9 +103,37 @@ impl<F: Forward> Handler<F> {
             }
         };
 
+        let code = resolved_message.metadata.response_code;
+        let answers = resolved_message.answers.len();
+        match admit(
+            self.rate_limiter.as_deref(),
+            request,
+            client_cookie,
+            code,
+            answers,
+        ) {
+            Decision::Send => {}
+            Decision::Truncate => {
+                return send_truncated(request, code, response_handle).await;
+            }
+            Decision::Drop => {
+                trace!(?code, "withheld reply");
+                return (unsent_reply_info(request, code), Delivery::Dropped);
+            }
+        }
+
         // The question comes from `request`, but the ID and flags from
         // `resolved_message`, so `resolver` must already have fixed those up.
-        let reply_edns = reply_edns(request, &resolved_message);
+        let mut reply_edns = reply_edns(request, &resolved_message, self.udp_payload_max);
+        if let Some(edns) = reply_edns.as_mut()
+            && let Some(cookie) = self.cookies.issue(client_cookie, client)
+        {
+            // Replacing rather than adding: a passed-through OPT record may
+            // carry the upstream's own cookie, which means nothing here.
+            edns.options_mut().remove(EdnsCode::Cookie);
+            edns.options_mut()
+                .insert(EdnsOption::Unknown(u16::from(EdnsCode::Cookie), cookie));
+        }
         let mut reply_builder = MessageResponseBuilder::from_message_request(request);
         if let Some(edns) = reply_edns.as_ref() {
             reply_builder.edns(edns);
@@ -101,6 +161,50 @@ impl<F: Forward> Handler<F> {
                 )
             }
         }
+    }
+}
+
+/// Whether this reply may be sent, which only a UDP client's budget can
+/// refuse: TCP, `DoT` and `DoH` clients completed a handshake, so nothing they
+/// are sent can have been aimed at someone else. Without a `rate_limiter`
+/// every client is served whatever it asks for.
+fn admit(
+    rate_limiter: Option<&RateLimiter>,
+    request: &Request,
+    client_cookie: ClientCookie,
+    code: ResponseCode,
+    answers: usize,
+) -> Decision {
+    let Some(rate_limiter) = rate_limiter else {
+        return Decision::Send;
+    };
+    if request.protocol() != Protocol::Udp {
+        return Decision::Send;
+    }
+    // A client that answered a cookie only its own address could have been
+    // sent has proved that address, so its replies reach nobody else.
+    if client_cookie.proves_address() {
+        return Decision::Send;
+    }
+    rate_limiter.admit(request.src().ip(), reply_kind(code, answers))
+}
+
+/// The value of the request's COOKIE option, if it sent one.
+fn request_cookie(request: &Request) -> Option<&[u8]> {
+    match request.edns.as_ref()?.option(EdnsCode::Cookie)? {
+        EdnsOption::Unknown(_, cookie) => Some(cookie),
+        // hickory decodes a COOKIE option as `Unknown`, so nothing else
+        // reaches here.
+        _ => None,
+    }
+}
+
+/// Which budget a reply is charged to. A NOERROR carrying no record is
+/// negative too (RFC 2308 §2.2), and as cheap to draw in bulk as NXDOMAIN.
+fn reply_kind(code: ResponseCode, answers: usize) -> ReplyKind {
+    match code {
+        ResponseCode::NoError if answers > 0 => ReplyKind::Answer,
+        _ => ReplyKind::Negative,
     }
 }
 
@@ -137,15 +241,27 @@ impl<F: Forward> RequestHandler for Handler<F> {
 /// The OPT record to answer with, or `None` for a client that sent none,
 /// which RFC 6891 §7 says must not get one back.
 ///
-/// The upstream's, capped at what the client advertised: hickory sizes the
-/// UDP reply from this record, so passing the upstream's size through would
-/// let a reply outgrow what the client can reassemble. Neither size needs
+/// The upstream's, capped at what the client advertised and, over UDP, at
+/// `udp_payload_max` as well: hickory sizes the UDP reply from this record,
+/// so the upstream's size passed through would let a reply outgrow what the
+/// client can reassemble, and the client's own would let a spoofed query
+/// name the size of the answer someone else receives. Neither size needs
 /// flooring at 512: hickory applies RFC 6891 §6.2.3 itself, both when parsing
 /// an OPT record and in `set_max_payload`.
-fn reply_edns(request: &Request, resolved_message: &Message) -> Option<Edns> {
+fn reply_edns(request: &Request, resolved_message: &Message, udp_payload_max: u16) -> Option<Edns> {
     let client_payload = request.edns.as_ref()?.max_payload();
     let mut reply_edns = resolved_message.edns.clone()?;
-    reply_edns.set_max_payload(reply_edns.max_payload().min(client_payload));
+    let agreed_payload = reply_edns.max_payload().min(client_payload);
+    // Only a UDP reply is sized from this record, and only UDP is spoofable.
+    let payload = if request.protocol() == Protocol::Udp {
+        agreed_payload.min(udp_payload_max)
+    } else {
+        agreed_payload
+    };
+    if payload < agreed_payload {
+        metrics::udp_payload_capped();
+    }
+    reply_edns.set_max_payload(payload);
     Some(reply_edns)
 }
 
@@ -201,6 +317,37 @@ async fn send_error<R: ResponseHandler>(
         Ok(response_info) => (response_info, Delivery::Sent),
         Err(source) => {
             warn!(error = %ErrorChain(&source), ?code, "failed to send error response");
+            (unsent_reply_info(request, code), Delivery::Unsent)
+        }
+    }
+}
+
+/// Replies with `code`, no records and TC set, so a client over its budget
+/// asks again over TCP, which a spoofed source cannot complete.
+///
+/// No OPT record goes with it: the reply is empty, so nothing needs sizing,
+/// and TC is what the client acts on.
+async fn send_truncated<R: ResponseHandler>(
+    request: &Request,
+    code: ResponseCode,
+    mut response_handle: R,
+) -> (ResponseInfo, Delivery) {
+    let mut reply_metadata = error_metadata(request, code);
+    reply_metadata.recursion_available = true;
+    reply_metadata.truncation = true;
+
+    trace!(?code, "truncated reply over the rate limit");
+    let reply = MessageResponseBuilder::from_message_request(request).build(
+        reply_metadata,
+        iter::empty(),
+        iter::empty(),
+        iter::empty(),
+        iter::empty(),
+    );
+    match response_handle.send_response(reply).await {
+        Ok(response_info) => (response_info, Delivery::Sent),
+        Err(source) => {
+            warn!(error = %ErrorChain(&source), "failed to send truncated response");
             (unsent_reply_info(request, code), Delivery::Unsent)
         }
     }

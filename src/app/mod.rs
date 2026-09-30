@@ -17,6 +17,7 @@ use crate::http;
 use crate::metrics_endpoint::Endpoint;
 use crate::policy::Policy;
 use crate::pool::EdgePool;
+use crate::ratelimit::RateLimiter;
 use crate::resolver::Resolver;
 use crate::server::{self, BoundListeners};
 use crate::telemetry::{self, TraceExport};
@@ -72,8 +73,10 @@ pub async fn run(config: Config, shutdown: impl Future<Output = ()>) -> Result<(
         upstream,
         policy,
     ));
+    let rate_limiter = config.ratelimit().cloned().map(RateLimiter::new);
     let bound_listeners =
-        server::bind(config.server().clone(), Arc::clone(&resolver)).map_err(ErrorKind::Server)?;
+        server::bind(config.server().clone(), Arc::clone(&resolver), rate_limiter)
+            .map_err(ErrorKind::Server)?;
 
     let cancel_token = CancellationToken::new();
     let mut tasks = Tasks::new();

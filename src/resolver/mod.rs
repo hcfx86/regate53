@@ -9,6 +9,7 @@ mod coalesce;
 mod error;
 mod metrics;
 mod rewrite;
+mod synthesize;
 mod warm;
 
 use std::future::Future;
@@ -102,8 +103,9 @@ impl<F: Forward> Resolver<F> {
         }
     }
 
-    /// Answers `query`, which arrived over `transport`, from the cache when
-    /// it holds a reply to the same question, and from the query already
+    /// Answers `query`, which arrived over `transport`: here where the
+    /// operation isn't one this server performs, from the cache when it
+    /// holds a reply to the same question, and from the query already
     /// forwarding that question when one is in flight.
     ///
     /// # Errors
@@ -111,6 +113,9 @@ impl<F: Forward> Resolver<F> {
     /// Fails only if the query could not be forwarded; answers such as
     /// NXDOMAIN are successes.
     pub(crate) async fn resolve(&self, query: &Message, transport: Transport) -> Result<Message> {
+        if let Some(reply) = synthesize::reply(query) {
+            return Ok(reply);
+        }
         let Some(cache_key) = CacheKey::of(query) else {
             // Without one question to key on there is nothing to decide,
             // keep or share.

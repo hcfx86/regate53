@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hickory_proto::op::{Edns, Query, ResponseCode};
+use hickory_proto::op::{Edns, OpCode, Query, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA, CNAME};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use metrics_util::debugging::{DebugValue, DebuggingRecorder};
@@ -348,6 +348,41 @@ async fn forwards_for(resolver: &Resolver<Counting>, requests: &[Message]) -> us
         resolver.resolve(request, Transport::Udp).await.unwrap();
     }
     resolver.forwarder.calls.load(Ordering::Relaxed)
+}
+
+/// An operation this server doesn't perform must not become an upstream
+/// query, and `ANY` must not fetch the large answer it is asked for.
+#[tokio::test]
+async fn what_this_server_answers_itself_is_never_forwarded() {
+    let mut update = query(1, "example.com.");
+    update.metadata.op_code = OpCode::Update;
+    let mut any = query(2, "example.com.");
+    any.queries = vec![Query::new(
+        Name::from_ascii("example.com.").unwrap(),
+        RecordType::ANY,
+    )];
+
+    let resolver = resolver_with(Counting::new(answered("example.com.", Vec::new())));
+
+    assert_eq!(forwards_for(&resolver, &[update, any]).await, 0);
+}
+
+/// Answered here every time, so nothing of it reaches the cache either.
+#[tokio::test]
+async fn a_repeated_any_question_is_still_answered_here() {
+    let mut any = query(1, "example.com.");
+    any.queries = vec![Query::new(
+        Name::from_ascii("example.com.").unwrap(),
+        RecordType::ANY,
+    )];
+    let resolver = resolver_with(Counting::new(answered("example.com.", Vec::new())));
+
+    for _ in 0..2 {
+        let reply = resolver.resolve(&any, Transport::Udp).await.unwrap();
+
+        assert_eq!(reply.answers.len(), 1);
+    }
+    assert_eq!(resolver.forwarder.calls.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

@@ -21,6 +21,7 @@ pub(super) struct ConfigFile {
     #[serde(default)]
     pub(super) cache: CacheSection,
     pub(super) metrics: MetricsSection,
+    pub(super) ratelimit: Option<RateLimitSection>,
     pub(super) opentelemetry: Option<OpenTelemetrySection>,
 }
 
@@ -30,6 +31,10 @@ pub(super) struct ServerSection {
     pub(super) listen: Vec<SocketAddr>,
     #[serde(with = "humantime_serde")]
     pub(super) tcp_idle_timeout: Duration,
+    /// Optional: the default suits any network, so there is nothing an
+    /// operator must decide.
+    #[serde(default = "default_udp_payload_max")]
+    pub(super) udp_payload_max: u16,
     /// Required exactly when `dot` or `doh` is present, which `validate`
     /// checks.
     pub(super) tls: Option<TlsSection>,
@@ -37,6 +42,12 @@ pub(super) struct ServerSection {
     pub(super) dot: Option<DotSection>,
     /// Optional: omitting it disables `DoH`.
     pub(super) doh: Option<DohSection>,
+}
+
+/// The EDNS payload size DNS Flag Day 2020 settled on, which fits the
+/// common Ethernet MTU without fragmenting.
+fn default_udp_payload_max() -> u16 {
+    1232
 }
 
 #[derive(Debug, Deserialize)]
@@ -123,6 +134,17 @@ impl Default for CacheSection {
 #[serde(deny_unknown_fields)]
 pub(super) struct MetricsSection {
     pub(super) listen: SocketAddr,
+}
+
+/// Optional: omitting it serves every client whatever it asks for.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RateLimitSection {
+    pub(super) responses_per_second: u32,
+    pub(super) negative_responses_per_second: u32,
+    #[serde(with = "humantime_serde")]
+    pub(super) window: Duration,
+    pub(super) slip: u32,
 }
 
 /// Builds `telemetry`'s settings. Optional: omitting it disables trace

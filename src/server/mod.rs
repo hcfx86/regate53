@@ -19,6 +19,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
 
+use crate::ratelimit::RateLimiter;
 use crate::resolver::{Forward, Resolver};
 pub(crate) use error::{Result, ServerError};
 use handler::Handler;
@@ -41,6 +42,10 @@ pub(crate) struct Settings {
     /// open. It also bounds a TLS handshake and reading a `DoH` request. Never
     /// zero.
     pub(crate) tcp_idle_timeout: Duration,
+    /// Ceiling on the EDNS payload size a UDP reply may advertise, which
+    /// bounds how large an answer a spoofed query can aim at someone else.
+    /// At least 512, the size RFC 6891 §6.2.3 treats as the floor.
+    pub(crate) udp_payload_max: u16,
     /// `None` when neither `DoT` nor `DoH` is enabled.
     pub(crate) encrypted: Option<EncryptedSettings>,
 }
@@ -92,6 +97,10 @@ pub(crate) struct BoundListeners<F> {
 /// Binds a UDP socket and a TCP listener for every configured address, then
 /// a listener for every `DoT` and `DoH` address, in that order.
 ///
+/// Every listener shares `rate_limiter`, so one budget per client covers the
+/// server rather than one per socket. `None` serves every client whatever it
+/// asks for.
+///
 /// Binding up front makes an address in use a startup failure rather than a
 /// task dying later, and loading the certificate here does the same for a
 /// bad one.
@@ -103,8 +112,13 @@ pub(crate) struct BoundListeners<F> {
 pub(crate) fn bind<F: Forward>(
     settings: Settings,
     resolver: Arc<Resolver<F>>,
+    rate_limiter: Option<RateLimiter>,
 ) -> Result<BoundListeners<F>> {
-    let handler = Handler::new(resolver);
+    let handler = Handler::new(
+        resolver,
+        settings.udp_payload_max,
+        rate_limiter.map(Arc::new),
+    );
     let idle_timeout = settings.tcp_idle_timeout;
     let mut listeners = Vec::with_capacity(settings.listen.len() * 2);
 

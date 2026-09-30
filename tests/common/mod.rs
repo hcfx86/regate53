@@ -18,8 +18,11 @@ use hickory_net::h2::HttpsClientStream;
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::tls::default_provider;
 use hickory_net::xfer::DnsRequestSender;
-use hickory_proto::op::{DnsRequest, DnsRequestOptions, Message, MessageType, Query, ResponseCode};
+use hickory_proto::op::{
+    DnsRequest, DnsRequestOptions, Edns, Message, MessageType, Query, ResponseCode,
+};
 use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use regate53::Config;
 use rustls::pki_types::pem::PemObject;
@@ -198,6 +201,27 @@ pub(crate) fn query(id: u16, name: &str) -> Message {
     message
 }
 
+/// A query for [`SMALL`] carrying `cookie` as its COOKIE option.
+pub(crate) fn cookie_query(id: u16, cookie: &[u8]) -> Message {
+    let mut message = query(id, SMALL);
+    let mut edns = Edns::new();
+    edns.set_max_payload(1232);
+    edns.options_mut().insert(EdnsOption::Unknown(
+        u16::from(EdnsCode::Cookie),
+        cookie.to_vec(),
+    ));
+    message.set_edns(edns);
+    message
+}
+
+/// The COOKIE option a reply carries, if it carries one.
+pub(crate) fn cookie_of(reply: &Message) -> Option<Vec<u8>> {
+    match reply.edns.as_ref()?.option(EdnsCode::Cookie)? {
+        EdnsOption::Unknown(_, cookie) => Some(cookie.clone()),
+        _ => None,
+    }
+}
+
 /// An empty answer to `request`, as a recursive resolver replies.
 fn answer_to(request: &Message) -> Message {
     let mut response = request.clone();
@@ -311,6 +335,18 @@ async fn write_tcp_message(stream: &mut (impl AsyncWrite + Unpin), message: &Mes
 
 /// Panics if no reply comes within `wait`.
 pub(crate) async fn ask_udp(server: SocketAddr, request: &Message, wait: Duration) -> Message {
+    ask_udp_within(server, request, wait)
+        .await
+        .unwrap_or_else(|| panic!("no reply from {server} within {wait:?}"))
+}
+
+/// The reply to `request`, or `None` if none arrived within `wait`, for the
+/// cases where being sent nothing is the behaviour under test.
+pub(crate) async fn ask_udp_within(
+    server: SocketAddr,
+    request: &Message,
+    wait: Duration,
+) -> Option<Message> {
     // The client socket has to be of the same family as the server address.
     let client_addr = if server.is_ipv4() {
         "127.0.0.1:0"
@@ -326,9 +362,9 @@ pub(crate) async fn ask_udp(server: SocketAddr, request: &Message, wait: Duratio
     let mut buf = vec![0_u8; 4096];
     let len = timeout(wait, client_socket.recv(&mut buf))
         .await
-        .unwrap_or_else(|_| panic!("no reply from {server} within {wait:?}"))
+        .ok()?
         .unwrap();
-    Message::from_vec(&buf[..len]).unwrap()
+    Some(Message::from_vec(&buf[..len]).unwrap())
 }
 
 /// The head and body of a plain HTTP/1.1 GET.

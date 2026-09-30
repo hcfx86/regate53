@@ -11,7 +11,8 @@ use std::str::FromStr;
 use tracing::debug;
 
 use crate::{
-    blocklist, cache, cloudflare, metrics_endpoint, pool, resolver, server, telemetry, upstream,
+    blocklist, cache, cloudflare, metrics_endpoint, pool, ratelimit, resolver, server, telemetry,
+    upstream,
 };
 
 pub use error::ConfigError;
@@ -30,6 +31,7 @@ pub struct Config {
     resolver: resolver::Settings,
     cache: cache::Settings,
     metrics_endpoint: metrics_endpoint::Settings,
+    ratelimit: Option<ratelimit::Settings>,
     telemetry: Option<telemetry::Settings>,
 }
 
@@ -86,6 +88,10 @@ impl Config {
 
     pub(crate) fn metrics_endpoint(&self) -> &metrics_endpoint::Settings {
         &self.metrics_endpoint
+    }
+
+    pub(crate) fn ratelimit(&self) -> Option<&ratelimit::Settings> {
+        self.ratelimit.as_ref()
     }
 
     pub(crate) fn telemetry(&self) -> Option<&telemetry::Settings> {

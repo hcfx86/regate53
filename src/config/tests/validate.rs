@@ -80,6 +80,31 @@ fn rejects_zero_durations() {
     }
 }
 
+/// Anything lower is served as 512 anyway, so a ceiling under it would not
+/// be the one in force.
+#[test]
+fn rejects_a_udp_payload_max_below_the_edns_floor() {
+    for value in ["0", "511"] {
+        assert_eq!(
+            rejection(&edited(
+                FIXTURE,
+                "udp_payload_max = 1400",
+                &format!("udp_payload_max = {value}")
+            )),
+            ("server.udp_payload_max".to_owned(), "must be at least 512")
+        );
+    }
+}
+
+#[test]
+fn accepts_the_edns_floor_as_a_udp_payload_max() {
+    let config: Config = edited(FIXTURE, "udp_payload_max = 1400", "udp_payload_max = 512")
+        .parse()
+        .unwrap();
+
+    assert_eq!(config.server().udp_payload_max, 512);
+}
+
 #[test]
 fn rejects_zero_sizes() {
     for (from, to, field) in [
@@ -96,6 +121,58 @@ fn rejects_zero_sizes() {
             (field.to_owned(), "must be greater than 0")
         );
     }
+}
+
+/// The whole section, so a bad value inside it is reported rather than
+/// quietly leaving the limit off.
+const RATELIMIT_SECTION: &str = "[ratelimit]\nresponses_per_second = 20\nnegative_responses_per_second = 5\nwindow = \"15s\"\nslip = 2\n\n[metrics]";
+
+fn fixture_with_ratelimit(from: &str, to: &str) -> String {
+    let with_section = edited(FIXTURE, "[metrics]", RATELIMIT_SECTION);
+    edited(&with_section, from, to)
+}
+
+#[test]
+fn rejects_rates_of_zero() {
+    for (from, to, field) in [
+        (
+            "responses_per_second = 20",
+            "responses_per_second = 0",
+            "ratelimit.responses_per_second",
+        ),
+        (
+            "negative_responses_per_second = 5",
+            "negative_responses_per_second = 0",
+            "ratelimit.negative_responses_per_second",
+        ),
+    ] {
+        assert_eq!(
+            rejection(&fixture_with_ratelimit(from, to)),
+            (field.to_owned(), "must be greater than 0")
+        );
+    }
+}
+
+#[test]
+fn rejects_a_zero_ratelimit_window() {
+    assert_eq!(
+        rejection(&fixture_with_ratelimit(
+            r#"window = "15s""#,
+            r#"window = "0s""#
+        )),
+        ("ratelimit.window".to_owned(), "must not be zero")
+    );
+}
+
+/// 0 is the setting that drops every reply over the limit rather than
+/// letting a share through truncated.
+#[test]
+fn accepts_a_slip_of_zero() {
+    let config: Config = fixture_with_ratelimit("slip = 2", "slip = 0")
+        .parse()
+        .unwrap();
+
+    assert_eq!(config.ratelimit().map(|settings| settings.slip), Some(0));
 }
 
 /// Padding would otherwise reach `pool` and fail every TLS probe with an

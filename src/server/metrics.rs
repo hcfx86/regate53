@@ -10,6 +10,7 @@ use super::handler::Delivery;
 
 const RESPONSES: &str = "regate53_responses_total";
 const QUERY_DURATION: &str = "regate53_query_duration_seconds";
+const UDP_PAYLOAD_CAPPED: &str = "regate53_udp_payload_capped_total";
 const TLS_CERTIFICATE_RELOADS: &str = "regate53_tls_certificate_reloads_total";
 const TLS_CERTIFICATE_LOADED_TIMESTAMP: &str = "regate53_tls_certificate_loaded_timestamp_seconds";
 
@@ -30,6 +31,11 @@ pub(super) fn describe() {
         QUERY_DURATION,
         Unit::Seconds,
         "Time from a query being handled to its reply being sent."
+    );
+    describe_counter!(
+        UDP_PAYLOAD_CAPPED,
+        Unit::Count,
+        "UDP replies whose advertised payload size `server.udp_payload_max` lowered."
     );
     describe_counter!(
         TLS_CERTIFICATE_RELOADS,
@@ -55,6 +61,10 @@ pub(super) fn reply(protocol: Protocol, code: ResponseCode, delivery: Delivery, 
     histogram!(QUERY_DURATION, "transport" => transport).record(elapsed);
 }
 
+pub(super) fn udp_payload_capped() {
+    counter!(UDP_PAYLOAD_CAPPED).increment(1);
+}
+
 pub(super) fn certificate_reload(outcome: ReloadOutcome) {
     let outcome = match outcome {
         ReloadOutcome::Ok => "ok",
@@ -75,6 +85,7 @@ fn delivery_label(delivery: Delivery) -> &'static str {
     match delivery {
         Delivery::Sent => "sent",
         Delivery::Unsent => "unsent",
+        Delivery::Dropped => "dropped",
     }
 }
 

@@ -1,7 +1,7 @@
 //! Turns the parsed config file into each module's `Settings`, rejecting
 //! values their types can't rule out.
 
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use tracing::trace;
@@ -10,12 +10,13 @@ use super::Config;
 use super::error::{ConfigError, ErrorKind, Result};
 use super::file::{
     BlocklistSection, CacheSection, CloudflareSection, ConfigFile, DohSection, DotSection,
-    MetricsSection, OpenTelemetrySection, PoolSection, ResolverSection, ServerSection, TlsSection,
-    UpstreamSection,
+    MetricsSection, OpenTelemetrySection, PoolSection, RateLimitSection, ResolverSection,
+    ServerSection, TlsSection, UpstreamSection,
 };
 use crate::http::{ProbeHost, Url};
 use crate::{
-    blocklist, cache, cloudflare, metrics_endpoint, pool, resolver, server, telemetry, upstream,
+    blocklist, cache, cloudflare, metrics_endpoint, pool, ratelimit, resolver, server, telemetry,
+    upstream,
 };
 
 pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
@@ -29,6 +30,7 @@ pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
         resolver: resolver_settings(config_file.resolver)?,
         cache: cache_settings(config_file.cache)?,
         metrics_endpoint: metrics_endpoint_settings(config_file.metrics),
+        ratelimit: ratelimit_settings(config_file.ratelimit)?,
         telemetry: telemetry_settings(config_file.opentelemetry)?,
     })
 }
@@ -38,6 +40,7 @@ fn server_settings(section: ServerSection) -> Result<server::Settings> {
         listen: non_empty("server.listen", section.listen)?,
         // Zero would close every connection before its first query arrives.
         tcp_idle_timeout: non_zero_duration("server.tcp_idle_timeout", section.tcp_idle_timeout)?,
+        udp_payload_max: udp_payload_max("server.udp_payload_max", section.udp_payload_max)?,
         encrypted: encrypted_settings(section.tls, section.dot, section.doh)?,
     })
 }
@@ -99,6 +102,15 @@ fn doh_path(field: &str, path: String) -> Result<String> {
     Ok(path)
 }
 
+/// RFC 6891 §6.2.3 treats anything under 512 as 512, and hickory raises it
+/// on the way out, so a smaller ceiling would not be the one served.
+fn udp_payload_max(field: &str, value: u16) -> Result<u16> {
+    if value < 512 {
+        return Err(invalid(field, "must be at least 512"));
+    }
+    Ok(value)
+}
+
 fn upstream_settings(section: UpstreamSection) -> Result<upstream::Settings> {
     Ok(upstream::Settings {
         servers: non_empty("upstream.servers", section.servers)?,
@@ -151,6 +163,26 @@ fn metrics_endpoint_settings(section: MetricsSection) -> metrics_endpoint::Setti
     metrics_endpoint::Settings {
         listen: section.listen,
     }
+}
+
+fn ratelimit_settings(section: Option<RateLimitSection>) -> Result<Option<ratelimit::Settings>> {
+    section
+        .map(|section| {
+            Ok(ratelimit::Settings {
+                responses_per_second: non_zero_u32(
+                    "ratelimit.responses_per_second",
+                    section.responses_per_second,
+                )?,
+                negative_responses_per_second: non_zero_u32(
+                    "ratelimit.negative_responses_per_second",
+                    section.negative_responses_per_second,
+                )?,
+                // Zero would leave no budget to spend at all.
+                window: non_zero_duration("ratelimit.window", section.window)?,
+                slip: section.slip,
+            })
+        })
+        .transpose()
 }
 
 fn telemetry_settings(
@@ -206,6 +238,10 @@ fn non_zero_duration(field: &str, duration: Duration) -> Result<Duration> {
 
 fn non_zero_usize(field: &str, value: usize) -> Result<NonZeroUsize> {
     NonZeroUsize::new(value).ok_or_else(|| invalid(field, "must be greater than 0"))
+}
+
+fn non_zero_u32(field: &str, value: u32) -> Result<NonZeroU32> {
+    NonZeroU32::new(value).ok_or_else(|| invalid(field, "must be greater than 0"))
 }
 
 fn https_urls(field: &str, urls: Vec<String>) -> Result<Vec<Url>> {

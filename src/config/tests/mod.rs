@@ -1,4 +1,4 @@
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use super::*;
@@ -12,6 +12,7 @@ pub(super) const FIXTURE: &str = r#"
 [server]
 listen = ["0.0.0.0:53", "[::]:53"]
 tcp_idle_timeout = "5s"
+udp_payload_max = 1400
 
 [upstream]
 servers = ["8.8.8.8:53", "1.1.1.1:53"]
@@ -77,6 +78,7 @@ fn parses_every_setting() {
         &server::Settings {
             listen: vec!["0.0.0.0:53".parse().unwrap(), "[::]:53".parse().unwrap()],
             tcp_idle_timeout: Duration::from_secs(5),
+            udp_payload_max: 1400,
             encrypted: None,
         }
     );
@@ -139,13 +141,13 @@ fn parses_every_setting() {
     assert_eq!(config.telemetry(), None);
 }
 
-/// The encrypted sections, placed after `[server]`'s own keys, since TOML
+/// The encrypted sections, placed after every `[server]` key, since TOML
 /// ends a table's keys at the next header.
 pub(super) fn fixture_with_server_sections(server_sections: &str) -> String {
     edited(
         FIXTURE,
-        "tcp_idle_timeout = \"5s\"\n",
-        &format!("tcp_idle_timeout = \"5s\"\n\n{server_sections}\n"),
+        "[upstream]",
+        &format!("{server_sections}\n[upstream]"),
     )
 }
 
@@ -219,6 +221,44 @@ fn defaults_cache_size() {
             }
         );
     }
+}
+
+#[test]
+fn defaults_udp_payload_max() {
+    let config: Config = edited(FIXTURE, "udp_payload_max = 1400\n", "")
+        .parse()
+        .unwrap();
+
+    assert_eq!(config.server().udp_payload_max, 1232);
+}
+
+#[test]
+fn parses_optional_ratelimit_section() {
+    let toml_text = edited(
+        FIXTURE,
+        "[metrics]",
+        "[ratelimit]\nresponses_per_second = 20\nnegative_responses_per_second = 5\nwindow = \"15s\"\nslip = 2\n\n[metrics]",
+    );
+
+    let config: Config = toml_text.parse().unwrap();
+
+    assert_eq!(
+        config.ratelimit(),
+        Some(&ratelimit::Settings {
+            responses_per_second: NonZeroU32::new(20).unwrap(),
+            negative_responses_per_second: NonZeroU32::new(5).unwrap(),
+            window: Duration::from_secs(15),
+            slip: 2,
+        })
+    );
+}
+
+/// Omitting it serves every client whatever it asks for.
+#[test]
+fn ratelimit_is_off_when_the_section_is_absent() {
+    let config: Config = FIXTURE.parse().unwrap();
+
+    assert_eq!(config.ratelimit(), None);
 }
 
 #[test]

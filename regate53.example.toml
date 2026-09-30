@@ -1,5 +1,6 @@
 # Example Regate53 configuration. Every setting is required, except
-# `[cache]` and `[opentelemetry]`, which are optional.
+# `server.udp_payload_max`, `[cache]` and `[opentelemetry]`, which are
+# optional.
 # Durations use humantime syntax: "500ms", "3s", "5m", "24h".
 
 [server]
@@ -9,6 +10,12 @@ listen = ["0.0.0.0:30153", "[::]:30153"]
 # it also bounds a TLS handshake. RFC 7766 recommends a default on the
 # order of seconds; zero is rejected.
 tcp_idle_timeout = "5s"
+# Optional, the default is shown: the largest EDNS payload size a UDP reply
+# may advertise, which bounds the answer a spoofed query can aim at someone
+# else. 1232 is what DNS Flag Day 2020 settled on, and it fits the common
+# Ethernet MTU without fragmenting; anything larger is answered over TCP
+# after a truncated reply. At least 512, the floor RFC 6891 sets.
+udp_payload_max = 1232
 
 # Optional: DNS over TLS and DNS over HTTPS, each enabled by its section.
 # Both present the certificate in [server.tls], which is required with
@@ -74,6 +81,25 @@ size = 10000
 # Where Prometheus scrapes GET /metrics, and GET /healthz answers liveness
 # checks. Keep it off public interfaces.
 listen = "127.0.0.1:30154"
+
+# Optional: omit this section to serve every client whatever it asks for.
+# Only plain UDP is limited: a TCP, DoT or DoH client completed a handshake,
+# so its replies can't have been aimed at a spoofed source. Budgets are per
+# client /24 (IPv4) or /56 (IPv6), since an attacker spreads a victim's
+# addresses across one.
+# [ratelimit]
+# # Replies a second, per client prefix.
+# responses_per_second = 20
+# # The same for NXDOMAIN, NODATA and error answers, which are cheap to draw
+# # in bulk from made-up names and cost an upstream query each.
+# negative_responses_per_second = 5
+# # How long a quiet client may go and still spend its whole budget at once,
+# # so `responses_per_second` × `window` replies may arrive in a burst.
+# window = "15s"
+# # One reply in this many over the limit is sent truncated instead of
+# # dropped, so a real client sharing the prefix retries over TCP and still
+# # resolves; 0 drops every one.
+# slip = 2
 
 # Optional: omit this section to disable trace export.
 # [opentelemetry]

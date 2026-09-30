@@ -11,7 +11,8 @@ mod common;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{Edns, MessageType, ResponseCode};
+use hickory_proto::op::{Edns, MessageType, OpCode, ResponseCode};
+use hickory_proto::rr::RecordType;
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use regate53::Config;
 use tokio::io::AsyncReadExt;
@@ -175,6 +176,236 @@ async fn answers_servfail_when_no_upstream_responds() {
     // Even a failed reply reports that this server recurses.
     assert!(reply.metadata.recursion_available);
     assert_eq!(reply.metadata.id, 1);
+
+    forwarder.stop().await;
+}
+
+/// A budget of 3 replies, spent on a burst, after which UDP clients are sent
+/// nothing while TCP still answers: the transports that proved their address
+/// are never limited.
+#[tokio::test]
+async fn withholds_udp_replies_over_the_rate_limit() {
+    let upstream_port = free_port();
+    spawn_stub_upstream(upstream_port);
+    let dns_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config_text = format!(
+        "{}\n[ratelimit]\nresponses_per_second = 1\nnegative_responses_per_second = 1\nwindow = \"3s\"\nslip = 0\n",
+        config_toml(
+            &format!(r#"["{dns_addr}"]"#),
+            &servers(&[upstream_port]),
+            "2s",
+            metrics_addr,
+        )
+    );
+    let forwarder = start_with(&config_text, dns_addr, metrics_addr).await;
+
+    let mut answered = 0;
+    let mut withheld = 0;
+    for id in 1..=8 {
+        let reply = ask_udp_within(
+            forwarder.dns_addr,
+            &query(id, SMALL),
+            Duration::from_millis(100),
+        )
+        .await;
+        match reply {
+            Some(reply) => {
+                assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+                answered += 1;
+            }
+            None => withheld += 1,
+        }
+    }
+    assert!(answered >= 3, "answered {answered} of 8");
+    assert!(withheld >= 3, "withheld {withheld} of 8");
+
+    // The same client over TCP, with its UDP budget spent.
+    let over_tcp = ask_tcp(forwarder.dns_addr, &query(9, SMALL)).await;
+    assert_eq!(over_tcp.metadata.response_code, ResponseCode::NoError);
+
+    let scraped = scrape(&forwarder).await;
+    let dropped = sample(
+        &scraped,
+        "regate53_rate_limited_total",
+        &[("action", "dropped"), ("budget", "responses")],
+    );
+    assert_eq!(dropped, Some(f64::from(withheld)));
+    assert_eq!(
+        sample(
+            &scraped,
+            "regate53_responses_total",
+            &[
+                ("transport", "udp"),
+                ("rcode", "noerror"),
+                ("outcome", "dropped"),
+            ],
+        ),
+        Some(f64::from(withheld))
+    );
+
+    forwarder.stop().await;
+}
+
+/// A client that returns the server cookie it was given has proved its
+/// address, so its budget never runs out — the point of RFC 7873 here.
+#[tokio::test]
+async fn a_cookie_from_the_client_lifts_the_rate_limit() {
+    let upstream_port = free_port();
+    spawn_stub_upstream(upstream_port);
+    let dns_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config_text = format!(
+        "{}\n[ratelimit]\nresponses_per_second = 1\nnegative_responses_per_second = 1\nwindow = \"1s\"\nslip = 0\n",
+        config_toml(
+            &format!(r#"["{dns_addr}"]"#),
+            &servers(&[upstream_port]),
+            "2s",
+            metrics_addr,
+        )
+    );
+    let forwarder = start_with(&config_text, dns_addr, metrics_addr).await;
+    let wait = Duration::from_millis(200);
+
+    // A client cookie alone earns the server cookie, but no exemption yet.
+    let learned = ask_udp(forwarder.dns_addr, &cookie_query(1, &[7; 8]), wait).await;
+    let server_cookie = cookie_of(&learned).expect("a cookie client is answered with one");
+    assert_eq!(server_cookie.len(), 24);
+    assert_eq!(&server_cookie[..8], &[7; 8]);
+
+    // Returning it, the same client stays served past its budget.
+    for id in 2..=6 {
+        let reply = ask_udp_within(forwarder.dns_addr, &cookie_query(id, &server_cookie), wait)
+            .await
+            .unwrap_or_else(|| panic!("query {id} should be served on a verified cookie"));
+
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        assert!(!reply.metadata.truncation);
+    }
+
+    // The recorder is process-wide, so only labels this is the sole writer
+    // of can be asserted by value; that the five queries above were served
+    // at all is what proves the exemption.
+    let scraped = scrape(&forwarder).await;
+    for (result, count) in [("verified", 5.0), ("client_only", 1.0)] {
+        assert_eq!(
+            sample(
+                &scraped,
+                "regate53_client_cookies_total",
+                &[("result", result)]
+            ),
+            Some(count),
+            "{result}"
+        );
+    }
+
+    forwarder.stop().await;
+}
+
+/// RFC 7873 §5.2.2: valid COOKIE lengths are 8 and 16 to 40.
+#[tokio::test]
+async fn a_cookie_of_an_invalid_length_is_a_formerr() {
+    let upstream_port = free_port();
+    spawn_stub_upstream(upstream_port);
+    let forwarder = start(&servers(&[upstream_port]), "2s").await;
+
+    for length in [1_usize, 7, 9, 15, 41] {
+        let request = cookie_query(1, &vec![0_u8; length]);
+
+        let reply = ask_udp(forwarder.dns_addr, &request, Duration::from_secs(2)).await;
+
+        assert_eq!(
+            reply.metadata.response_code,
+            ResponseCode::FormErr,
+            "{length} bytes"
+        );
+    }
+
+    forwarder.stop().await;
+}
+
+/// Over the limit with `slip` set, a share of replies goes out empty with TC
+/// so a real client behind the same prefix retries over TCP.
+#[tokio::test]
+async fn truncates_a_share_of_the_replies_it_withholds() {
+    let upstream_port = free_port();
+    spawn_stub_upstream(upstream_port);
+    let dns_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config_text = format!(
+        "{}\n[ratelimit]\nresponses_per_second = 1\nnegative_responses_per_second = 1\nwindow = \"1s\"\nslip = 1\n",
+        config_toml(
+            &format!(r#"["{dns_addr}"]"#),
+            &servers(&[upstream_port]),
+            "2s",
+            metrics_addr,
+        )
+    );
+    let forwarder = start_with(&config_text, dns_addr, metrics_addr).await;
+
+    // A burst of 1, so with `slip = 1` every reply after it is truncated.
+    let mut truncated = None;
+    for id in 1..=3 {
+        let reply = ask_udp_within(
+            forwarder.dns_addr,
+            &query(id, SMALL),
+            Duration::from_millis(100),
+        )
+        .await;
+        if let Some(reply) = reply.filter(|reply| reply.metadata.truncation) {
+            truncated = Some(reply);
+        }
+    }
+
+    let truncated = truncated.expect("a reply over the limit should be truncated");
+    assert!(truncated.answers.is_empty());
+    assert!(truncated.metadata.recursion_available);
+
+    // The retry it asks for answers in full.
+    let over_tcp = ask_tcp(forwarder.dns_addr, &query(9, SMALL)).await;
+    assert_eq!(over_tcp.answers.len(), 1);
+
+    forwarder.stop().await;
+}
+
+/// Both are answered with no upstream listening at all, so neither was
+/// forwarded, and the replies come back off the wire, so hickory encodes a
+/// synthesized HINFO and a `NotImp` the same as any other reply.
+#[tokio::test]
+async fn answers_any_and_unserved_opcodes_without_forwarding() {
+    let forwarder = start(&servers(&[free_port()]), "300ms").await;
+    let wait = Duration::from_secs(2);
+
+    let mut any = query(1, SMALL);
+    any.queries[0].set_query_type(RecordType::ANY);
+    let any_reply = ask_udp(forwarder.dns_addr, &any, wait).await;
+
+    assert_eq!(any_reply.metadata.response_code, ResponseCode::NoError);
+    let [record] = any_reply.answers.as_slice() else {
+        panic!("expected one answer, got {:?}", any_reply.answers);
+    };
+    assert_eq!(record.record_type(), RecordType::HINFO);
+    assert_eq!(record.ttl, 3600);
+
+    let mut update = query(2, SMALL);
+    update.metadata.op_code = OpCode::Update;
+    let update_reply = ask_udp(forwarder.dns_addr, &update, wait).await;
+
+    assert_eq!(update_reply.metadata.response_code, ResponseCode::NotImp);
+    assert_eq!(update_reply.metadata.op_code, OpCode::Update);
+
+    let scraped = scrape(&forwarder).await;
+    for reason in ["any_query", "unsupported_opcode"] {
+        assert_eq!(
+            sample(
+                &scraped,
+                "regate53_synthesized_replies_total",
+                &[("reason", reason)]
+            ),
+            Some(1.0),
+            "{reason}"
+        );
+    }
 
     forwarder.stop().await;
 }
