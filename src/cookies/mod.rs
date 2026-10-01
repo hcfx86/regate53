@@ -25,10 +25,6 @@ const SERVER_COOKIE: usize = 16;
 /// covers them as they arrived.
 const STAMP: usize = 8;
 
-/// RFC 7873 §4: a client cookie alone, or one followed by a server cookie of
-/// 8 to 32 bytes.
-const VALID_LENGTHS: (usize, std::ops::RangeInclusive<usize>) = (CLIENT_COOKIE, 16..=40);
-
 /// The structure and hash RFC 9018 §4.1 defines.
 const VERSION: u8 = 1;
 const RESERVED: [u8; 3] = [0; 3];
@@ -109,36 +105,31 @@ impl CookieKeeper {
         let Some(cookie) = cookie else {
             return ClientCookie::Absent;
         };
-        let (client_only, with_server) = VALID_LENGTHS;
-        if cookie.len() != client_only && !with_server.contains(&cookie.len()) {
-            return ClientCookie::Malformed;
-        }
-
-        let Ok(half) = <[u8; CLIENT_COOKIE]>::try_from(&cookie[..CLIENT_COOKIE]) else {
-            // Unreachable: every valid length is at least `CLIENT_COOKIE`.
+        let Some((&half, server_half)) = cookie.split_first_chunk::<CLIENT_COOKIE>() else {
             return ClientCookie::Malformed;
         };
-        let server_half = &cookie[CLIENT_COOKIE..];
-        if server_half.is_empty() {
-            return ClientCookie::ClientOnly(half);
-        }
-        if self.issued(server_half, half, client) {
-            ClientCookie::Verified(half)
-        } else {
-            ClientCookie::Unrecognised(half)
+        match server_half.len() {
+            // RFC 7873 §4: the client half alone, or a server cookie of 8 to
+            // 32 bytes after it; §5.2.2 makes any other length a FORMERR.
+            0 => ClientCookie::ClientOnly(half),
+            8..=32 if self.issued(server_half, half, client) => ClientCookie::Verified(half),
+            8..=32 => ClientCookie::Unrecognised(half),
+            _ => ClientCookie::Malformed,
         }
     }
 
-    /// Whether `server_half` is one of ours for `client`, still in date.
+    /// Whether `server_half` is one of ours for `client`, still in date. A
+    /// half of another version is not, nor one of any length but the 16 bytes
+    /// this issues, which no hash of ours can match.
     fn issued(&self, server_half: &[u8], client_half: [u8; CLIENT_COOKIE], client: IpAddr) -> bool {
-        if server_half.len() != SERVER_COOKIE || server_half[0] != VERSION {
-            return false;
-        }
-        let (stamp, hash) = server_half.split_at(STAMP);
-        let Ok(timestamp) = <[u8; 4]>::try_from(&stamp[4..]) else {
+        let Some((stamp, hash)) = server_half.split_first_chunk::<STAMP>() else {
             return false;
         };
-        let age = seconds_since(u32::from_be_bytes(timestamp), unix_seconds());
+        // RFC 9018 §4.2: the reserved octets are not checked, only hashed.
+        let [VERSION, _, _, _, timestamp @ ..] = stamp else {
+            return false;
+        };
+        let age = seconds_since(u32::from_be_bytes(*timestamp), unix_seconds());
         if !(-MAX_SKEW..=MAX_AGE).contains(&age) {
             return false;
         }
@@ -175,14 +166,12 @@ impl CookieKeeper {
     }
 
     /// RFC 9018 §4.4's hash, over
-    /// `Client Cookie | Version | Reserved | Timestamp | Client-IP`, where
-    /// `stamp` is those middle three fields exactly as they arrived, so
-    /// tampering with any of them fails the check.
+    /// `Client Cookie | Version | Reserved | Timestamp | Client-IP`, with
+    /// `stamp` the middle three fields exactly as they arrived, so tampering
+    /// with any of them fails the check.
     ///
-    /// Keyed with `RandomState` rather than the SipHash-2-4 the RFC names:
-    /// that algorithm is there so an anycast set can share one secret, and
-    /// this server is one process checking only the cookies it issued
-    /// itself.
+    /// Keyed with `RandomState` rather than the SipHash-2-4 the RFC names,
+    /// which is there so an anycast set can share one secret.
     fn hash(&self, client_half: [u8; CLIENT_COOKIE], stamp: &[u8], client: IpAddr) -> [u8; 8] {
         // Built in place: 32 bytes is the largest RFC 9018 §4.4 input, and
         // this runs on the query path.
@@ -209,7 +198,7 @@ impl CookieKeeper {
 /// the signed distance from `timestamp` to `now`, positive for a cookie
 /// issued in the past.
 fn seconds_since(timestamp: u32, now: u32) -> i32 {
-    i32::from_ne_bytes(now.wrapping_sub(timestamp).to_ne_bytes())
+    now.wrapping_sub(timestamp).cast_signed()
 }
 
 /// RFC 9018 §4.3's timestamp: seconds since 1 January 1970 UTC, wrapping in

@@ -23,11 +23,9 @@ const IPV4_PREFIX: u32 = 24;
 const IPV6_PREFIX: u32 = 56;
 
 /// Buckets held at once, fixed so a flood can't grow this table. An attack
-/// collapses to few prefixes by design — its point is to concentrate on one
-/// victim — so what this really has to cover is how many prefixes reach the
-/// server legitimately, and about 1 MB covers far more than any home
-/// network has. `regate53_rate_limit_collisions_total` shows it being
-/// outgrown.
+/// concentrates on one victim by design, so what 1.5 MiB has to cover is the
+/// legitimate traffic's diversity; `regate53_rate_limit_collisions_total`
+/// shows it being outgrown.
 const BUCKETS: usize = 16_384;
 
 #[derive(Debug, Clone)]
@@ -39,10 +37,11 @@ pub(crate) struct Settings {
     /// zero.
     pub(crate) negative_responses_per_second: NonZeroU32,
     /// How long a client may go unheard and still spend its whole budget at
-    /// once, which is what the bucket holds. Never zero.
+    /// once, which is what the bucket holds. Never zero, and never so short
+    /// that either rate leaves a budget holding under one reply.
     pub(crate) window: Duration,
-    /// One reply in this many over the limit is truncated rather than
-    /// dropped; 0 drops every one.
+    /// One refusal in this many is truncated rather than dropped; 0 drops
+    /// every one.
     pub(crate) slip: u32,
 }
 
@@ -57,13 +56,11 @@ pub(crate) enum ReplyKind {
     Negative,
 }
 
-/// What to do with a reply the limiter was asked about.
+/// What became of a reply its client's budget turned away.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
-pub(crate) enum Decision {
-    Send,
-    /// Send it empty with TC set, so a real client asks again over TCP,
-    /// which a spoofed one cannot.
+pub(crate) enum Refusal {
+    /// Sent empty, with TC set.
     Truncate,
     Drop,
 }
@@ -71,136 +68,132 @@ pub(crate) enum Decision {
 #[derive(Debug)]
 pub(crate) struct RateLimiter {
     settings: Settings,
-    buckets: Box<[Mutex<Bucket>]>,
+    /// `None` where no prefix has claimed the bucket yet.
+    buckets: Box<[Mutex<Option<Bucket>>]>,
     /// Seeded per process, so which prefixes share a bucket can't be chosen
     /// from outside.
-    bucket_index: RandomState,
+    bucket_hasher: RandomState,
 }
 
 impl RateLimiter {
     pub(crate) fn new(settings: Settings) -> Self {
         metrics::describe();
-        let buckets = (0..BUCKETS)
-            .map(|_| Mutex::new(Bucket::default()))
-            .collect();
+        let buckets = (0..BUCKETS).map(|_| Mutex::new(None)).collect();
         Self {
             settings,
             buckets,
-            bucket_index: RandomState::new(),
+            bucket_hasher: RandomState::new(),
         }
     }
 
-    /// Whether a reply of `kind` may be sent to `client`.
+    /// Charges a reply of `kind` to `client`'s prefix: how the prefix's
+    /// budget turned it away, or `None` to send it.
     ///
-    /// Charges the reply to the client's prefix, so calling this decides and
-    /// spends in one step.
-    pub(crate) fn admit(&self, client: IpAddr, kind: ReplyKind) -> Decision {
+    /// Deciding and spending are one step, so asking has already spent.
+    pub(crate) fn admit(&self, client: IpAddr, kind: ReplyKind) -> Option<Refusal> {
         let prefix = prefix_of(client);
-        let hash = usize::try_from(self.bucket_index.hash_one(prefix) % self.buckets.len() as u64)
-            .unwrap_or_default();
+        let index =
+            usize::try_from(self.bucket_hasher.hash_one(prefix) % self.buckets.len() as u64)
+                .unwrap_or_default();
+        let now = Instant::now();
 
         // A panic in one query must not fail every query after it.
-        let mut bucket = self.buckets[hash]
+        let mut held = self.buckets[index]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if bucket.claim(prefix) {
+        let bucket = held.get_or_insert_with(|| Bucket::new(prefix, now));
+        if bucket.prefix != prefix {
             metrics::collided();
+            *bucket = Bucket::new(prefix, now);
         }
+        let refusal = bucket.charge(kind, &self.settings, now);
+        // The recorder takes locks of its own, so this one goes first.
+        drop(held);
 
-        let decision = bucket.charge(kind, &self.settings, Instant::now());
-        drop(bucket);
-        if let Decision::Truncate | Decision::Drop = decision {
-            metrics::limited(decision, kind);
+        if let Some(refusal) = refusal {
+            metrics::limited(refusal, kind);
         }
-        decision
+        refusal
     }
 }
 
-/// One prefix's budgets, or nobody's until a first reply claims it.
+/// One prefix's budgets, until another prefix takes the bucket over with
+/// budgets of its own.
 #[derive(Debug)]
 struct Bucket {
-    prefix: Option<IpAddr>,
-    answers: Tokens,
-    negatives: Tokens,
-    /// Replies turned away since the last one that slipped through
-    /// truncated.
-    refused: u32,
-}
-
-impl Default for Bucket {
-    fn default() -> Self {
-        Self {
-            prefix: None,
-            answers: Tokens::Unspent,
-            negatives: Tokens::Unspent,
-            refused: 0,
-        }
-    }
+    prefix: IpAddr,
+    answers: Budget,
+    negatives: Budget,
 }
 
 impl Bucket {
-    /// Takes this bucket over for `prefix` unless it already holds it,
-    /// returning whether another prefix was turned out of it.
-    fn claim(&mut self, prefix: IpAddr) -> bool {
-        if self.prefix == Some(prefix) {
-            return false;
+    fn new(prefix: IpAddr, now: Instant) -> Self {
+        Self {
+            prefix,
+            answers: Budget::new(now),
+            negatives: Budget::new(now),
         }
-        let collided = self.prefix.is_some();
-        *self = Self {
-            prefix: Some(prefix),
-            ..Self::default()
-        };
-        collided
     }
 
-    fn charge(&mut self, kind: ReplyKind, settings: &Settings, now: Instant) -> Decision {
-        let (tokens, per_second) = match kind {
+    fn charge(&mut self, kind: ReplyKind, settings: &Settings, now: Instant) -> Option<Refusal> {
+        let (budget, per_second) = match kind {
             ReplyKind::Answer => (&mut self.answers, settings.responses_per_second),
             ReplyKind::Negative => (&mut self.negatives, settings.negative_responses_per_second),
         };
-        if tokens.spend(per_second, settings.window, now) {
-            self.refused = 0;
-            return Decision::Send;
-        }
-
-        self.refused += 1;
-        // Every `slip`th refusal is answered truncated instead, so a real
-        // client sharing this prefix still resolves, over TCP.
-        if settings.slip != 0 && self.refused.is_multiple_of(settings.slip) {
-            Decision::Truncate
-        } else {
-            Decision::Drop
-        }
+        budget.charge(per_second, settings.window, settings.slip, now)
     }
 }
 
-/// A budget's remaining replies, full until the first is spent so a client
-/// heard from for the first time isn't charged for the silence before it.
+/// One budget's replies left and its run of refusals, which each budget
+/// counts for itself: a client sent the answers it asked for is still owed a
+/// truncated reply for the names it made up.
 #[derive(Debug)]
-enum Tokens {
-    Unspent,
-    Spent { left: f64, refilled_at: Instant },
+struct Budget {
+    left: f64,
+    refilled_at: Instant,
+    refused: u32,
 }
 
-impl Tokens {
-    /// Takes one token, refilling first for the time since the last spend,
-    /// and reports whether there was one to take.
-    fn spend(&mut self, per_second: NonZeroU32, window: Duration, now: Instant) -> bool {
-        let burst = f64::from(per_second.get()) * window.as_secs_f64();
-        let left = match *self {
-            Self::Unspent => burst,
-            Self::Spent { left, refilled_at } => {
-                let refill = (now - refilled_at).as_secs_f64() * f64::from(per_second.get());
-                (left + refill).min(burst)
-            }
-        };
+impl Budget {
+    /// Full until the first reply is spent, so a client heard from for the
+    /// first time isn't charged for the silence before it. The first refill
+    /// lowers this to the burst.
+    fn new(refilled_at: Instant) -> Self {
+        Self {
+            left: f64::INFINITY,
+            refilled_at,
+            refused: 0,
+        }
+    }
 
-        let spent = left >= 1.0;
-        *self = Self::Spent {
-            left: if spent { left - 1.0 } else { left },
-            refilled_at: now,
-        };
-        spent
+    /// Takes one reply from this budget, refilling it first for the time
+    /// since the last charge.
+    ///
+    /// `None` where there was a reply left to take, so it may be sent.
+    fn charge(
+        &mut self,
+        per_second: NonZeroU32,
+        window: Duration,
+        slip: u32,
+        now: Instant,
+    ) -> Option<Refusal> {
+        let burst = f64::from(per_second.get()) * window.as_secs_f64();
+        let refill = (now - self.refilled_at).as_secs_f64() * f64::from(per_second.get());
+        self.left = (self.left + refill).min(burst);
+        self.refilled_at = now;
+
+        if self.left >= 1.0 {
+            self.left -= 1.0;
+            self.refused = 0;
+            return None;
+        }
+
+        self.refused += 1;
+        if slip != 0 && self.refused.is_multiple_of(slip) {
+            Some(Refusal::Truncate)
+        } else {
+            Some(Refusal::Drop)
+        }
     }
 }
 

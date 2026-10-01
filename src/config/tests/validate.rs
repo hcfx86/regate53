@@ -1,3 +1,5 @@
+use std::num::NonZeroU32;
+
 use crate::config::error::ErrorKind;
 use crate::config::tests::{
     DOH_SECTION, DOT_SECTION, FIXTURE, TLS_SECTION, edited, fixture_with_server_sections,
@@ -161,6 +163,51 @@ fn rejects_a_zero_ratelimit_window() {
             r#"window = "0s""#
         )),
         ("ratelimit.window".to_owned(), "must not be zero")
+    );
+}
+
+/// A budget holding under one reply refuses every one, a client's first
+/// included, so the window is checked against both rates rather than only
+/// against zero.
+#[test]
+fn rejects_a_budget_holding_less_than_one_reply() {
+    for (window, field) in [
+        ("10ms", "ratelimit.responses_per_second"),
+        ("100ms", "ratelimit.negative_responses_per_second"),
+    ] {
+        assert_eq!(
+            rejection(&fixture_with_ratelimit(
+                r#"window = "15s""#,
+                &format!(r#"window = "{window}""#)
+            )),
+            (
+                field.to_owned(),
+                "must allow at least one reply in `ratelimit.window`"
+            ),
+            "{window}"
+        );
+    }
+}
+
+/// The boundary is one whole reply, which a burst of exactly one is.
+#[test]
+fn accepts_a_budget_holding_exactly_one_reply() {
+    let toml_text = edited(
+        &fixture_with_ratelimit(
+            "negative_responses_per_second = 5",
+            "negative_responses_per_second = 1",
+        ),
+        r#"window = "15s""#,
+        r#"window = "1s""#,
+    );
+
+    let config: Config = toml_text.parse().unwrap();
+
+    assert_eq!(
+        config
+            .ratelimit()
+            .map(|settings| settings.negative_responses_per_second),
+        NonZeroU32::new(1)
     );
 }
 

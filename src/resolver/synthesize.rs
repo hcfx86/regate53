@@ -72,6 +72,12 @@ fn answer(query: &Message, code: ResponseCode, record: Option<Record>) -> Messag
         reply.edns = Some(reply_edns);
     }
     match_to_request(&mut reply, query);
+    if reply.metadata.op_code != OpCode::Query {
+        // An UPDATE carries Z bits where a query has RD and RA, and RFC 2136
+        // §2.1 requires them zero; no other operation here reads them either.
+        reply.metadata.recursion_desired = false;
+        reply.metadata.recursion_available = false;
+    }
     reply
 }
 

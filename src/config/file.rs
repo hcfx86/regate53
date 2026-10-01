@@ -44,8 +44,9 @@ pub(super) struct ServerSection {
     pub(super) doh: Option<DohSection>,
 }
 
-/// The EDNS payload size DNS Flag Day 2020 settled on, which fits the
-/// common Ethernet MTU without fragmenting.
+/// The ceiling a UDP reply's advertised size is lowered to unless an
+/// operator says otherwise: DNS Flag Day 2020's size, large enough for
+/// nearly every answer and small enough to bound a spoofed query's gain.
 fn default_udp_payload_max() -> u16 {
     1232
 }
@@ -105,7 +106,7 @@ pub(super) struct PoolSection {
     pub(super) probe_timeout: Duration,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResolverSection {
     #[serde(with = "humantime_serde")]
@@ -115,7 +116,7 @@ pub(super) struct ResolverSection {
 
 /// Optional, section and key alike: the size is a memory bound that suits
 /// any home network, so there is nothing an operator must decide.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct CacheSection {
     pub(super) size: usize,
@@ -130,14 +131,14 @@ impl Default for CacheSection {
 /// Builds `metrics_endpoint`'s settings: a crate module named `metrics`
 /// would clash with the `metrics` crate, so only the section keeps the
 /// operator's name.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct MetricsSection {
     pub(super) listen: SocketAddr,
 }
 
 /// Optional: omitting it serves every client whatever it asks for.
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RateLimitSection {
     pub(super) responses_per_second: u32,

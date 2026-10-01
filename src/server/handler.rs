@@ -13,7 +13,7 @@ use tracing::{Instrument, Span, debug, info_span, trace, warn};
 use super::metrics;
 use crate::cookies::{ClientCookie, CookieKeeper};
 use crate::error::ErrorChain;
-use crate::ratelimit::{Decision, RateLimiter, ReplyKind};
+use crate::ratelimit::{RateLimiter, Refusal, ReplyKind};
 use crate::resolver::{Forward, Resolver, Transport};
 
 /// Whether a reply reached the client. A reply that couldn't be sent is still
@@ -72,55 +72,31 @@ impl<F: Forward> Handler<F> {
         request: &Request,
         mut response_handle: R,
     ) -> (ResponseInfo, Delivery) {
-        let Some(transport) = transport(request) else {
-            return send_error(request, ResponseCode::NotImp, response_handle).await;
-        };
-
         let client = request.src().ip();
         let client_cookie = self.cookies.inspect(request_cookie(request), client);
-        if let ClientCookie::Malformed = client_cookie {
-            // RFC 7873 §5.2.2: a COOKIE option of any other length.
-            trace!("cookie option of an invalid length");
-            return send_error(request, ResponseCode::FormErr, response_handle).await;
-        }
+        let resolved = self.resolved(request, client_cookie).await;
 
-        // Parsed again because forwarding needs a `Message`, and hickory only
-        // exposes its own `MessageRequest`.
-        let query = match Message::from_vec(request.as_slice()) {
-            Ok(query) => query,
-            Err(source) => {
-                // Near impossible, since hickory already parsed this request.
-                debug!(error = %ErrorChain(&source), "query did not parse");
-                return send_error(request, ResponseCode::FormErr, response_handle).await;
-            }
+        // An error this server writes itself is still a reply a spoofed source
+        // receives, and it names nothing, so it costs the negative budget.
+        let (code, answers) = match &resolved {
+            Ok(resolved_message) => (
+                resolved_message.metadata.response_code,
+                resolved_message.answers.len(),
+            ),
+            Err(code) => (*code, 0),
         };
-
-        let resolved_message = match self.resolver.resolve(&query, transport).await {
-            Ok(resolved_message) => resolved_message,
-            Err(err) => {
-                warn!(error = %ErrorChain(&err), "failed to resolve query");
-                return send_error(request, ResponseCode::ServFail, response_handle).await;
-            }
-        };
-
-        let code = resolved_message.metadata.response_code;
-        let answers = resolved_message.answers.len();
-        match admit(
+        if let Some(refusal) = admit(
             self.rate_limiter.as_deref(),
             request,
             client_cookie,
-            code,
-            answers,
+            reply_kind(code, answers),
         ) {
-            Decision::Send => {}
-            Decision::Truncate => {
-                return send_truncated(request, code, response_handle).await;
-            }
-            Decision::Drop => {
-                trace!(?code, "withheld reply");
-                return (unsent_reply_info(request, code), Delivery::Dropped);
-            }
+            return withhold(request, code, refusal, response_handle).await;
         }
+        let Ok(resolved_message) = resolved else {
+            trace!(?code, "sending error reply");
+            return send_bare(request, code, Truncated::No, response_handle).await;
+        };
 
         // The question comes from `request`, but the ID and flags from
         // `resolved_message`, so `resolver` must already have fixed those up.
@@ -146,11 +122,7 @@ impl<F: Forward> Handler<F> {
             resolved_message.additionals.iter(),
         );
 
-        trace!(
-            code = ?resolved_message.metadata.response_code,
-            answers = resolved_message.answers.len(),
-            "sending reply"
-        );
+        trace!(?code, answers, "sending reply");
         match response_handle.send_response(reply).await {
             Ok(response_info) => (response_info, Delivery::Sent),
             Err(source) => {
@@ -162,39 +134,94 @@ impl<F: Forward> Handler<F> {
             }
         }
     }
+
+    /// The reply `request` resolves to.
+    ///
+    /// # Errors
+    ///
+    /// The response code to answer with instead where there is nothing to
+    /// resolve: a cookie of a length RFC 7873 §5.2.2 rejects, a protocol this
+    /// server doesn't serve, a request that didn't parse, or a forward that
+    /// failed.
+    async fn resolved(
+        &self,
+        request: &Request,
+        client_cookie: ClientCookie,
+    ) -> Result<Message, ResponseCode> {
+        if let ClientCookie::Malformed = client_cookie {
+            trace!("cookie option of an invalid length");
+            return Err(ResponseCode::FormErr);
+        }
+        let Some(transport) = transport(request) else {
+            return Err(ResponseCode::NotImp);
+        };
+
+        // Parsed again because forwarding needs a `Message`, and hickory only
+        // exposes its own `MessageRequest`.
+        let query = Message::from_vec(request.as_slice()).map_err(|source| {
+            // Near impossible, since hickory already parsed this request.
+            debug!(error = %ErrorChain(&source), "query did not parse");
+            ResponseCode::FormErr
+        })?;
+
+        self.resolver
+            .resolve(&query, transport)
+            .await
+            .map_err(|err| {
+                warn!(error = %ErrorChain(&err), "failed to resolve query");
+                ResponseCode::ServFail
+            })
+    }
 }
 
-/// Whether this reply may be sent, which only a UDP client's budget can
-/// refuse: TCP, `DoT` and `DoH` clients completed a handshake, so nothing they
-/// are sent can have been aimed at someone else. Without a `rate_limiter`
-/// every client is served whatever it asks for.
+/// How a reply the budget turned away is withheld: truncated, or not sent at
+/// all, which only `Delivery::Dropped` records.
+async fn withhold<R: ResponseHandler>(
+    request: &Request,
+    code: ResponseCode,
+    refusal: Refusal,
+    response_handle: R,
+) -> (ResponseInfo, Delivery) {
+    match refusal {
+        Refusal::Truncate => {
+            trace!(?code, "truncated reply over the rate limit");
+            send_bare(request, code, Truncated::Yes, response_handle).await
+        }
+        Refusal::Drop => {
+            trace!(?code, "withheld reply");
+            (unsent_reply_info(request, code), Delivery::Dropped)
+        }
+    }
+}
+
+/// How a reply the budget allows is decided, which only a UDP client's budget
+/// can refuse: TCP, `DoT` and `DoH` clients completed a handshake, so nothing
+/// they are sent can have been aimed at someone else. Without a
+/// `rate_limiter` every client is served whatever it asks for.
 fn admit(
     rate_limiter: Option<&RateLimiter>,
     request: &Request,
     client_cookie: ClientCookie,
-    code: ResponseCode,
-    answers: usize,
-) -> Decision {
-    let Some(rate_limiter) = rate_limiter else {
-        return Decision::Send;
-    };
+    kind: ReplyKind,
+) -> Option<Refusal> {
+    let rate_limiter = rate_limiter?;
     if request.protocol() != Protocol::Udp {
-        return Decision::Send;
+        return None;
     }
     // A client that answered a cookie only its own address could have been
     // sent has proved that address, so its replies reach nobody else.
     if client_cookie.proves_address() {
-        return Decision::Send;
+        return None;
     }
-    rate_limiter.admit(request.src().ip(), reply_kind(code, answers))
+    rate_limiter.admit(request.src().ip(), kind)
 }
 
 /// The value of the request's COOKIE option, if it sent one.
 fn request_cookie(request: &Request) -> Option<&[u8]> {
     match request.edns.as_ref()?.option(EdnsCode::Cookie)? {
         EdnsOption::Unknown(_, cookie) => Some(cookie),
-        // hickory decodes a COOKIE option as `Unknown`, so nothing else
-        // reaches here.
+        // hickory has no COOKIE variant, so nothing else reaches here; an
+        // end-to-end test fails if a release gains one.
         _ => None,
     }
 }
@@ -293,50 +320,28 @@ fn query_span(request: &Request) -> Span {
     )
 }
 
-/// Replies with `code` and no records.
-///
-/// Not hickory's `error_msg`, which leaves RA unset.
-async fn send_error<R: ResponseHandler>(
-    request: &Request,
-    code: ResponseCode,
-    mut response_handle: R,
-) -> (ResponseInfo, Delivery) {
-    let mut reply_metadata = error_metadata(request, code);
-    // Even a failed reply reports that this server recurses.
-    reply_metadata.recursion_available = true;
-
-    trace!(?code, "sending error reply");
-    let reply = MessageResponseBuilder::from_message_request(request).build(
-        reply_metadata,
-        iter::empty(),
-        iter::empty(),
-        iter::empty(),
-        iter::empty(),
-    );
-    match response_handle.send_response(reply).await {
-        Ok(response_info) => (response_info, Delivery::Sent),
-        Err(source) => {
-            warn!(error = %ErrorChain(&source), ?code, "failed to send error response");
-            (unsent_reply_info(request, code), Delivery::Unsent)
-        }
-    }
+/// Whether a reply tells the client to ask again over TCP, which a spoofed
+/// source cannot complete.
+#[derive(Debug, Clone, Copy)]
+enum Truncated {
+    Yes,
+    No,
 }
 
-/// Replies with `code`, no records and TC set, so a client over its budget
-/// asks again over TCP, which a spoofed source cannot complete.
+/// Replies with `code` and no records.
 ///
-/// No OPT record goes with it: the reply is empty, so nothing needs sizing,
-/// and TC is what the client acts on.
-async fn send_truncated<R: ResponseHandler>(
+/// Not hickory's `error_msg`, which leaves RA unset. No OPT record goes with
+/// it either: the reply is empty, so nothing needs sizing, and where TC is
+/// set that is what the client acts on.
+async fn send_bare<R: ResponseHandler>(
     request: &Request,
     code: ResponseCode,
+    truncated: Truncated,
     mut response_handle: R,
 ) -> (ResponseInfo, Delivery) {
     let mut reply_metadata = error_metadata(request, code);
-    reply_metadata.recursion_available = true;
-    reply_metadata.truncation = true;
+    reply_metadata.truncation = matches!(truncated, Truncated::Yes);
 
-    trace!(?code, "truncated reply over the rate limit");
     let reply = MessageResponseBuilder::from_message_request(request).build(
         reply_metadata,
         iter::empty(),
@@ -347,7 +352,7 @@ async fn send_truncated<R: ResponseHandler>(
     match response_handle.send_response(reply).await {
         Ok(response_info) => (response_info, Delivery::Sent),
         Err(source) => {
-            warn!(error = %ErrorChain(&source), "failed to send truncated response");
+            warn!(error = %ErrorChain(&source), ?code, "failed to send bare reply");
             (unsent_reply_info(request, code), Delivery::Unsent)
         }
     }
@@ -357,11 +362,13 @@ async fn send_truncated<R: ResponseHandler>(
 fn error_metadata(request: &Request, code: ResponseCode) -> Metadata {
     let mut reply_metadata = Metadata::response_from_request(&request.metadata);
     reply_metadata.response_code = code;
+    // Even a failed reply reports that this server recurses.
+    reply_metadata.recursion_available = true;
     reply_metadata
 }
 
-/// What to report when the reply could not even be sent. RA is left unset
-/// because this is never encoded; only its response code is read.
+/// What to report for a reply that was never encoded, withheld or unsendable:
+/// only its response code is read.
 fn unsent_reply_info(request: &Request, code: ResponseCode) -> ResponseInfo {
     ResponseInfo::from(Header {
         metadata: error_metadata(request, code),

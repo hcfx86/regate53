@@ -27,9 +27,9 @@ pub(super) fn validate(config_file: ConfigFile) -> Result<Config> {
         cloudflare: cloudflare_settings(config_file.cloudflare)?,
         blocklist: blocklist_settings(config_file.blocklist)?,
         pool: pool_settings(config_file.pool)?,
-        resolver: resolver_settings(config_file.resolver)?,
-        cache: cache_settings(config_file.cache)?,
-        metrics_endpoint: metrics_endpoint_settings(config_file.metrics),
+        resolver: resolver_settings(&config_file.resolver)?,
+        cache: cache_settings(&config_file.cache)?,
+        metrics_endpoint: metrics_endpoint_settings(&config_file.metrics),
         ratelimit: ratelimit_settings(config_file.ratelimit)?,
         telemetry: telemetry_settings(config_file.opentelemetry)?,
     })
@@ -141,7 +141,7 @@ fn pool_settings(section: PoolSection) -> Result<pool::Settings> {
     })
 }
 
-fn resolver_settings(section: ResolverSection) -> Result<resolver::Settings> {
+fn resolver_settings(section: &ResolverSection) -> Result<resolver::Settings> {
     // DNS TTLs are whole seconds, so anything shorter would round down to 0.
     if section.rewritten_ttl < Duration::from_secs(1) {
         return Err(invalid("resolver.rewritten_ttl", "must be at least 1s"));
@@ -152,14 +152,14 @@ fn resolver_settings(section: ResolverSection) -> Result<resolver::Settings> {
     })
 }
 
-fn cache_settings(section: CacheSection) -> Result<cache::Settings> {
+fn cache_settings(section: &CacheSection) -> Result<cache::Settings> {
     Ok(cache::Settings {
         size: non_zero_usize("cache.size", section.size)?,
     })
 }
 
 /// Serde has already parsed the one address; nothing is left to check.
-fn metrics_endpoint_settings(section: MetricsSection) -> metrics_endpoint::Settings {
+fn metrics_endpoint_settings(section: &MetricsSection) -> metrics_endpoint::Settings {
     metrics_endpoint::Settings {
         listen: section.listen,
     }
@@ -168,21 +168,37 @@ fn metrics_endpoint_settings(section: MetricsSection) -> metrics_endpoint::Setti
 fn ratelimit_settings(section: Option<RateLimitSection>) -> Result<Option<ratelimit::Settings>> {
     section
         .map(|section| {
+            // Zero would leave no budget to spend at all.
+            let window = non_zero_duration("ratelimit.window", section.window)?;
             Ok(ratelimit::Settings {
-                responses_per_second: non_zero_u32(
+                responses_per_second: budget_rate(
                     "ratelimit.responses_per_second",
                     section.responses_per_second,
+                    window,
                 )?,
-                negative_responses_per_second: non_zero_u32(
+                negative_responses_per_second: budget_rate(
                     "ratelimit.negative_responses_per_second",
                     section.negative_responses_per_second,
+                    window,
                 )?,
-                // Zero would leave no budget to spend at all.
-                window: non_zero_duration("ratelimit.window", section.window)?,
+                window,
                 slip: section.slip,
             })
         })
         .transpose()
+}
+
+/// A budget holds `value × window` replies, so under one reply it would
+/// refuse every one, the first a client ever asks for included.
+fn budget_rate(field: &str, value: u32, window: Duration) -> Result<NonZeroU32> {
+    let per_second = non_zero_u32(field, value)?;
+    if f64::from(per_second.get()) * window.as_secs_f64() < 1.0 {
+        return Err(invalid(
+            field,
+            "must allow at least one reply in `ratelimit.window`",
+        ));
+    }
+    Ok(per_second)
 }
 
 fn telemetry_settings(

@@ -1,6 +1,6 @@
 use metrics::{Unit, counter, describe_counter};
 
-use super::{Decision, ReplyKind};
+use super::{Refusal, ReplyKind};
 
 const RATE_LIMITED: &str = "regate53_rate_limited_total";
 const COLLISIONS: &str = "regate53_rate_limit_collisions_total";
@@ -18,10 +18,10 @@ pub(super) fn describe() {
     );
 }
 
-pub(super) fn limited(decision: Decision, kind: ReplyKind) {
+pub(super) fn limited(refusal: Refusal, kind: ReplyKind) {
     counter!(
         RATE_LIMITED,
-        "action" => action_label(decision),
+        "action" => action_label(refusal),
         "budget" => budget_label(kind),
     )
     .increment(1);
@@ -31,12 +31,10 @@ pub(super) fn collided() {
     counter!(COLLISIONS).increment(1);
 }
 
-/// `Send` never reaches here, so it is grouped with the drops rather than
-/// given a label of its own, which would count sent replies twice.
-fn action_label(decision: Decision) -> &'static str {
-    match decision {
-        Decision::Truncate => "truncated",
-        Decision::Send | Decision::Drop => "dropped",
+fn action_label(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::Truncate => "truncated",
+        Refusal::Drop => "dropped",
     }
 }
 

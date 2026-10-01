@@ -9,6 +9,8 @@ mod cookies;
 mod error;
 mod http;
 mod metrics_endpoint;
+#[cfg(test)]
+mod metrics_testing;
 mod policy;
 mod pool;
 mod ratelimit;

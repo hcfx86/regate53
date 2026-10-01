@@ -8,7 +8,8 @@ use hickory_proto::rr::{DNSClass, LowerName, Name, RData, Record, RecordType};
 
 use super::whole_seconds;
 
-/// The EDNS payload size DNS Flag Day 2020 settled on, which fits the
+/// What a reply this server writes itself advertises it can send, unrelated
+/// to `server.udp_payload_max`: DNS Flag Day 2020's size, which fits the
 /// common Ethernet MTU without fragmenting.
 pub(super) const UNFRAGMENTED_PAYLOAD: u16 = 1232;
 

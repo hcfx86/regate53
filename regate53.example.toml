@@ -94,7 +94,9 @@ listen = "127.0.0.1:30154"
 # # in bulk from made-up names and cost an upstream query each.
 # negative_responses_per_second = 5
 # # How long a quiet client may go and still spend its whole budget at once,
-# # so `responses_per_second` × `window` replies may arrive in a burst.
+# # so `responses_per_second` × `window` replies may arrive in a burst. Each
+# # rate times it must come to at least one whole reply, or that budget could
+# # never spend one; zero is rejected.
 # window = "15s"
 # # One reply in this many over the limit is sent truncated instead of
 # # dropped, so a real client sharing the prefix retries over TCP and still

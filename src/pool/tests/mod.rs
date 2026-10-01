@@ -1,7 +1,5 @@
-use metrics_util::CompositeKey;
-use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-
 use super::*;
+use crate::metrics_testing::{Recorded, recorded, value};
 use crate::{blocklist, cloudflare};
 
 const IPS_V4: &str = "https://www.cloudflare.com/ips-v4";
@@ -47,43 +45,6 @@ fn edge_pool(size: usize) -> EdgePool {
 fn blocking(blocked: &[&str]) -> impl Fn(IpAddr) -> bool {
     let blocked: HashSet<IpAddr> = blocked.iter().map(|addr| addr.parse().unwrap()).collect();
     move |addr| blocked.contains(&addr)
-}
-
-/// Everything `record` records into a recorder of its own, read in one
-/// snapshot, since taking one resets every value it reads.
-fn recorded(record: impl FnOnce()) -> Vec<(CompositeKey, DebugValue)> {
-    let recorder = DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    ::metrics::with_local_recorder(&recorder, record);
-    snapshotter
-        .snapshot()
-        .into_vec()
-        .into_iter()
-        .map(|(key, _, _, value)| (key, value))
-        .collect()
-}
-
-#[expect(clippy::cast_precision_loss, reason = "test counts are tiny")]
-fn value(
-    recorded: &[(CompositeKey, DebugValue)],
-    name: &str,
-    labels: &[(&str, &str)],
-) -> Option<f64> {
-    recorded.iter().find_map(|(key, value)| {
-        let key = key.key();
-        let has_labels = labels.iter().all(|(label, label_value)| {
-            key.labels()
-                .any(|found| found.key() == *label && found.value() == *label_value)
-        });
-        if key.name() != name || !has_labels {
-            return None;
-        }
-        match value {
-            DebugValue::Counter(counter) => Some(*counter as f64),
-            DebugValue::Gauge(gauge) => Some(**gauge),
-            DebugValue::Histogram(_) => None,
-        }
-    })
 }
 
 #[test]
@@ -360,9 +321,7 @@ fn a_round_takes_the_ipv6_prefixes_seen_and_the_members_own() {
         policy_clone.observe_v6(v6(addr));
     }
 
-    let prefixes_gauge = |recorded: &[(CompositeKey, DebugValue)]| {
-        value(recorded, "regate53_pool_ipv6_prefixes", &[])
-    };
+    let prefixes_gauge = |recorded: &Recorded| value(recorded, "regate53_pool_ipv6_prefixes", &[]);
     let mut first_round = Vec::new();
     let recorded_first = recorded(|| first_round = edge_pool.v6_prefixes());
     let mut second_round = Vec::new();
@@ -389,7 +348,7 @@ fn a_round_takes_the_ipv6_prefixes_seen_and_the_members_own() {
 fn ipv6_candidates_are_drawn_only_from_prefixes_seen() {
     let edge_pool = edge_pool(1);
     let runtime = runtime();
-    let ipv6_unreachable = |recorded: &[(CompositeKey, DebugValue)]| {
+    let ipv6_unreachable = |recorded: &Recorded| {
         value(
             recorded,
             "regate53_pool_probes_total",

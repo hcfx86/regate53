@@ -187,18 +187,7 @@ async fn answers_servfail_when_no_upstream_responds() {
 async fn withholds_udp_replies_over_the_rate_limit() {
     let upstream_port = free_port();
     spawn_stub_upstream(upstream_port);
-    let dns_addr = local(free_port());
-    let metrics_addr = local(free_port());
-    let config_text = format!(
-        "{}\n[ratelimit]\nresponses_per_second = 1\nnegative_responses_per_second = 1\nwindow = \"3s\"\nslip = 0\n",
-        config_toml(
-            &format!(r#"["{dns_addr}"]"#),
-            &servers(&[upstream_port]),
-            "2s",
-            metrics_addr,
-        )
-    );
-    let forwarder = start_with(&config_text, dns_addr, metrics_addr).await;
+    let forwarder = start_rate_limited(&servers(&[upstream_port]), "2s", "3s", 0).await;
 
     let mut answered = 0;
     let mut withheld = 0;
@@ -224,25 +213,68 @@ async fn withholds_udp_replies_over_the_rate_limit() {
     let over_tcp = ask_tcp(forwarder.dns_addr, &query(9, SMALL)).await;
     assert_eq!(over_tcp.metadata.response_code, ResponseCode::NoError);
 
+    // Floors, not totals: the recorder is process-wide and these tests run
+    // at once, so another test's drops land in the same series. What this one
+    // guarantees is the three it withheld above.
     let scraped = scrape(&forwarder).await;
     let dropped = sample(
         &scraped,
         "regate53_rate_limited_total",
         &[("action", "dropped"), ("budget", "responses")],
     );
-    assert_eq!(dropped, Some(f64::from(withheld)));
-    assert_eq!(
-        sample(
-            &scraped,
-            "regate53_responses_total",
-            &[
-                ("transport", "udp"),
-                ("rcode", "noerror"),
-                ("outcome", "dropped"),
-            ],
-        ),
-        Some(f64::from(withheld))
+    assert!(dropped.is_some_and(|dropped| dropped >= 3.0), "{dropped:?}");
+    let as_responses = sample(
+        &scraped,
+        "regate53_responses_total",
+        &[
+            ("transport", "udp"),
+            ("rcode", "noerror"),
+            ("outcome", "dropped"),
+        ],
     );
+    assert!(
+        as_responses.is_some_and(|dropped| dropped >= 3.0),
+        "{as_responses:?}"
+    );
+
+    forwarder.stop().await;
+}
+
+/// A reply this server writes itself reaches a spoofed source like any other,
+/// so SERVFAIL is charged too — to the negative budget, since it names
+/// nothing.
+#[tokio::test]
+async fn withholds_error_replies_over_the_rate_limit() {
+    // Nothing listening upstream, so every query ends in SERVFAIL.
+    let forwarder = start_rate_limited(&servers(&[free_port()]), "50ms", "1s", 0).await;
+
+    let mut codes = Vec::new();
+    let mut withheld = 0;
+    for id in 1..=5 {
+        let reply = ask_udp_within(
+            forwarder.dns_addr,
+            &query(id, SMALL),
+            Duration::from_millis(150),
+        )
+        .await;
+        match reply {
+            Some(reply) => codes.push(reply.metadata.response_code),
+            None => withheld += 1,
+        }
+    }
+    assert!(
+        codes.iter().all(|code| *code == ResponseCode::ServFail),
+        "{codes:?}"
+    );
+    assert!(withheld >= 3, "withheld {withheld} of 5");
+
+    let scraped = scrape(&forwarder).await;
+    let dropped = sample(
+        &scraped,
+        "regate53_rate_limited_total",
+        &[("action", "dropped"), ("budget", "negative")],
+    );
+    assert!(dropped.is_some_and(|dropped| dropped >= 3.0), "{dropped:?}");
 
     forwarder.stop().await;
 }
@@ -253,18 +285,7 @@ async fn withholds_udp_replies_over_the_rate_limit() {
 async fn a_cookie_from_the_client_lifts_the_rate_limit() {
     let upstream_port = free_port();
     spawn_stub_upstream(upstream_port);
-    let dns_addr = local(free_port());
-    let metrics_addr = local(free_port());
-    let config_text = format!(
-        "{}\n[ratelimit]\nresponses_per_second = 1\nnegative_responses_per_second = 1\nwindow = \"1s\"\nslip = 0\n",
-        config_toml(
-            &format!(r#"["{dns_addr}"]"#),
-            &servers(&[upstream_port]),
-            "2s",
-            metrics_addr,
-        )
-    );
-    let forwarder = start_with(&config_text, dns_addr, metrics_addr).await;
+    let forwarder = start_rate_limited(&servers(&[upstream_port]), "2s", "1s", 0).await;
     let wait = Duration::from_millis(200);
 
     // A client cookie alone earns the server cookie, but no exemption yet.
@@ -330,18 +351,7 @@ async fn a_cookie_of_an_invalid_length_is_a_formerr() {
 async fn truncates_a_share_of_the_replies_it_withholds() {
     let upstream_port = free_port();
     spawn_stub_upstream(upstream_port);
-    let dns_addr = local(free_port());
-    let metrics_addr = local(free_port());
-    let config_text = format!(
-        "{}\n[ratelimit]\nresponses_per_second = 1\nnegative_responses_per_second = 1\nwindow = \"1s\"\nslip = 1\n",
-        config_toml(
-            &format!(r#"["{dns_addr}"]"#),
-            &servers(&[upstream_port]),
-            "2s",
-            metrics_addr,
-        )
-    );
-    let forwarder = start_with(&config_text, dns_addr, metrics_addr).await;
+    let forwarder = start_rate_limited(&servers(&[upstream_port]), "2s", "1s", 1).await;
 
     // A burst of 1, so with `slip = 1` every reply after it is truncated.
     let mut truncated = None;

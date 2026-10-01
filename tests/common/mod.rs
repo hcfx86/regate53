@@ -159,6 +159,37 @@ pub(crate) async fn start(servers: &str, upstream_timeout: &str) -> RunningForwa
     start_with(&config_text, dns_addr, metrics_addr).await
 }
 
+/// A forwarder limiting every client to one reply a second of each kind, so
+/// `window` is also its burst, with one refusal in `slip` truncated, or none
+/// when `slip` is 0.
+pub(crate) async fn start_rate_limited(
+    servers: &str,
+    upstream_timeout: &str,
+    window: &str,
+    slip: u32,
+) -> RunningForwarder {
+    let dns_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config_text = format!(
+        "{}\n{}",
+        config_toml(
+            &format!(r#"["{dns_addr}"]"#),
+            servers,
+            upstream_timeout,
+            metrics_addr,
+        ),
+        format_args!(
+            "[ratelimit]
+            responses_per_second = 1
+            negative_responses_per_second = 1
+            window = \"{window}\"
+            slip = {slip}
+            "
+        ),
+    );
+    start_with(&config_text, dns_addr, metrics_addr).await
+}
+
 /// Returns once `ready_addr` accepts TCP connections. The metrics address is
 /// bound first, then the DNS addresses in the order listed, UDP before TCP,
 /// then any `DoT` and `DoH` addresses, so `ready_addr` must be the last of those.

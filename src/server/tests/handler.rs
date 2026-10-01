@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use hickory_proto::op::Query;
 use hickory_proto::rr::{Name, RecordType};
-use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::*;
+use crate::metrics_testing::{counted, recorded};
 
 const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353);
 
@@ -144,6 +144,25 @@ fn one_reply_limiter() -> RateLimiter {
     })
 }
 
+/// What the budget says about `count` answers to `request` in a row, as a
+/// string of `s` for sent and `d` for dropped.
+fn decisions(
+    rate_limiter: Option<&RateLimiter>,
+    request: &Request,
+    client_cookie: ClientCookie,
+    count: usize,
+) -> String {
+    (0..count)
+        .map(
+            |_| match admit(rate_limiter, request, client_cookie, ReplyKind::Answer) {
+                None => 's',
+                Some(Refusal::Truncate) => 't',
+                Some(Refusal::Drop) => 'd',
+            },
+        )
+        .collect()
+}
+
 /// A spoofed source can only be aimed at over UDP, and it is the only
 /// transport whose replies cost the victim anything.
 #[tokio::test(start_paused = true)]
@@ -152,17 +171,9 @@ async fn only_udp_replies_are_rate_limited() {
         let rate_limiter = one_reply_limiter();
         let request = request_over(protocol, None);
 
-        for _ in 0..4 {
-            let decision = admit(
-                Some(&rate_limiter),
-                &request,
-                ClientCookie::Absent,
-                ResponseCode::NoError,
-                1,
-            );
+        let decided = decisions(Some(&rate_limiter), &request, ClientCookie::Absent, 4);
 
-            assert_eq!(decision, Decision::Send, "{protocol}");
-        }
+        assert_eq!(decided, "ssss", "{protocol}");
     }
 }
 
@@ -171,23 +182,9 @@ async fn a_udp_client_over_its_budget_is_refused() {
     let rate_limiter = one_reply_limiter();
     let request = request_advertising(None);
 
-    let first = admit(
-        Some(&rate_limiter),
-        &request,
-        ClientCookie::Absent,
-        ResponseCode::NoError,
-        1,
-    );
-    let second = admit(
-        Some(&rate_limiter),
-        &request,
-        ClientCookie::Absent,
-        ResponseCode::NoError,
-        1,
-    );
+    let decided = decisions(Some(&rate_limiter), &request, ClientCookie::Absent, 2);
 
-    assert_eq!(first, Decision::Send);
-    assert_eq!(second, Decision::Drop);
+    assert_eq!(decided, "sd");
 }
 
 /// The point of cookies: a client that proved its address can't be aiming
@@ -196,19 +193,15 @@ async fn a_udp_client_over_its_budget_is_refused() {
 async fn a_client_that_proved_its_address_is_never_limited() {
     let rate_limiter = one_reply_limiter();
     let request = request_advertising(None);
-    let verified = ClientCookie::Verified([0; 8]);
 
-    for _ in 0..4 {
-        let decision = admit(
-            Some(&rate_limiter),
-            &request,
-            verified,
-            ResponseCode::NoError,
-            1,
-        );
+    let decided = decisions(
+        Some(&rate_limiter),
+        &request,
+        ClientCookie::Verified([0; 8]),
+        4,
+    );
 
-        assert_eq!(decision, Decision::Send);
-    }
+    assert_eq!(decided, "ssss");
 }
 
 /// A cookie that proves nothing leaves the budget in force, so an attacker
@@ -222,23 +215,9 @@ async fn an_unproven_cookie_earns_no_exemption() {
         let rate_limiter = one_reply_limiter();
         let request = request_advertising(None);
 
-        let first = admit(
-            Some(&rate_limiter),
-            &request,
-            client_cookie,
-            ResponseCode::NoError,
-            1,
-        );
-        let second = admit(
-            Some(&rate_limiter),
-            &request,
-            client_cookie,
-            ResponseCode::NoError,
-            1,
-        );
+        let decided = decisions(Some(&rate_limiter), &request, client_cookie, 2);
 
-        assert_eq!(first, Decision::Send, "{client_cookie:?}");
-        assert_eq!(second, Decision::Drop, "{client_cookie:?}");
+        assert_eq!(decided, "sd", "{client_cookie:?}");
     }
 }
 
@@ -246,18 +225,9 @@ async fn an_unproven_cookie_earns_no_exemption() {
 async fn an_unconfigured_limit_serves_every_reply() {
     let request = request_advertising(None);
 
-    for _ in 0..4 {
-        assert_eq!(
-            admit(
-                None,
-                &request,
-                ClientCookie::Absent,
-                ResponseCode::NoError,
-                1
-            ),
-            Decision::Send
-        );
-    }
+    let decided = decisions(None, &request, ClientCookie::Absent, 4);
+
+    assert_eq!(decided, "ssss");
 }
 
 /// A NOERROR holding no record is "no data", which RFC 2308 §2.2 counts as
@@ -286,24 +256,10 @@ fn an_answer_with_no_records_is_charged_as_negative() {
 
 /// Sizes one reply into a recorder of its own and counts what it recorded.
 fn capped_count(request: &Request, resolved_message: &Message, udp_payload_max: u16) -> u64 {
-    let recorder = DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    ::metrics::with_local_recorder(&recorder, || {
+    let recorded = recorded(|| {
         let _reply_edns = reply_edns(request, resolved_message, udp_payload_max);
     });
-    snapshotter
-        .snapshot()
-        .into_vec()
-        .into_iter()
-        .find_map(|(key, _, _, value)| match value {
-            DebugValue::Counter(count)
-                if key.key().name() == "regate53_udp_payload_capped_total" =>
-            {
-                Some(count)
-            }
-            _ => None,
-        })
-        .unwrap_or_default()
+    counted(&recorded, "regate53_udp_payload_capped_total", &[])
 }
 
 #[test]

@@ -1,9 +1,9 @@
 use std::net::Ipv4Addr;
 
-use metrics_util::CompositeKey;
-use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-
 use super::*;
+use crate::metrics_testing::{counted, recorded};
+
+const CLIENT_COOKIES: &str = "regate53_client_cookies_total";
 
 const CLIENT: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 const HALF: [u8; CLIENT_COOKIE] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -219,38 +219,10 @@ fn every_cookie_result_is_counted() {
         "unrecognised",
         "verified",
     ] {
-        assert_eq!(counted(&recorded, result), 1, "{result}");
+        assert_eq!(
+            counted(&recorded, CLIENT_COOKIES, &[("result", result)]),
+            1,
+            "{result}"
+        );
     }
-}
-
-fn recorded(inspect: impl FnOnce()) -> Vec<(CompositeKey, DebugValue)> {
-    let recorder = DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    ::metrics::with_local_recorder(&recorder, inspect);
-    snapshotter
-        .snapshot()
-        .into_vec()
-        .into_iter()
-        .map(|(key, _, _, value)| (key, value))
-        .collect()
-}
-
-fn counted(recorded: &[(CompositeKey, DebugValue)], result: &str) -> u64 {
-    recorded
-        .iter()
-        .find_map(|(key, value)| {
-            let key = key.key();
-            let labelled = key
-                .labels()
-                .any(|label| label.key() == "result" && label.value() == result);
-            match value {
-                DebugValue::Counter(count)
-                    if key.name() == "regate53_client_cookies_total" && labelled =>
-                {
-                    Some(*count)
-                }
-                _ => None,
-            }
-        })
-        .unwrap_or_default()
 }

@@ -1,7 +1,5 @@
-use metrics_util::CompositeKey;
-use metrics_util::debugging::{DebugValue, DebuggingRecorder};
-
 use super::*;
+use crate::metrics_testing::{recorded, value};
 
 const MINUTE: Duration = Duration::from_mins(1);
 const HOUR: Duration = Duration::from_hours(1);
@@ -25,43 +23,6 @@ fn cache_of(size: usize, warm_set_size: usize) -> Cache<&'static str, u32> {
         HOUR,
         is_warmable,
     )
-}
-
-/// Everything `record` records into a recorder of its own, read in one
-/// snapshot, since taking one resets every value it reads.
-fn recorded(record: impl FnOnce()) -> Vec<(CompositeKey, DebugValue)> {
-    let recorder = DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    ::metrics::with_local_recorder(&recorder, record);
-    snapshotter
-        .snapshot()
-        .into_vec()
-        .into_iter()
-        .map(|(key, _, _, value)| (key, value))
-        .collect()
-}
-
-#[expect(clippy::cast_precision_loss, reason = "test counts are tiny")]
-fn value(
-    recorded: &[(CompositeKey, DebugValue)],
-    name: &str,
-    label: Option<(&str, &str)>,
-) -> Option<f64> {
-    recorded.iter().find_map(|(key, value)| {
-        let key = key.key();
-        let has_label = label.is_none_or(|(label, label_value)| {
-            key.labels()
-                .any(|found| found.key() == label && found.value() == label_value)
-        });
-        if key.name() != name || !has_label {
-            return None;
-        }
-        match value {
-            DebugValue::Counter(counter) => Some(*counter as f64),
-            DebugValue::Gauge(gauge) => Some(**gauge),
-            DebugValue::Histogram(_) => None,
-        }
-    })
 }
 
 #[test]
@@ -154,17 +115,11 @@ fn counts_lookups_and_entries() {
     });
 
     let requests = "regate53_cache_requests_total";
+    assert_eq!(value(&recorded, requests, &[("result", "hit")]), Some(2.0));
+    assert_eq!(value(&recorded, requests, &[("result", "miss")]), Some(1.0));
+    assert_eq!(value(&recorded, "regate53_cache_entries", &[]), Some(1.0));
     assert_eq!(
-        value(&recorded, requests, Some(("result", "hit"))),
-        Some(2.0)
-    );
-    assert_eq!(
-        value(&recorded, requests, Some(("result", "miss"))),
-        Some(1.0)
-    );
-    assert_eq!(value(&recorded, "regate53_cache_entries", None), Some(1.0));
-    assert_eq!(
-        value(&recorded, "regate53_cache_evictions_total", None),
+        value(&recorded, "regate53_cache_evictions_total", &[]),
         None
     );
 }
@@ -176,11 +131,11 @@ fn reports_both_configured_sizes() {
     });
 
     assert_eq!(
-        value(&recorded, "regate53_cache_capacity", None),
+        value(&recorded, "regate53_cache_capacity", &[]),
         Some(1000.0)
     );
     assert_eq!(
-        value(&recorded, "regate53_cache_warm_capacity", None),
+        value(&recorded, "regate53_cache_warm_capacity", &[]),
         Some(50.0)
     );
 }
@@ -197,10 +152,10 @@ fn counts_evictions_for_capacity() {
 
     let evictions = "regate53_cache_evictions_total";
     assert_eq!(
-        value(&recorded, evictions, Some(("cause", "capacity"))),
+        value(&recorded, evictions, &[("cause", "capacity")]),
         Some(1.0)
     );
-    assert_eq!(value(&recorded, "regate53_cache_entries", None), Some(1.0));
+    assert_eq!(value(&recorded, "regate53_cache_entries", &[]), Some(1.0));
 }
 
 #[test]
@@ -214,10 +169,10 @@ fn counts_evictions_for_expiry() {
 
     let evictions = "regate53_cache_evictions_total";
     assert_eq!(
-        value(&recorded, evictions, Some(("cause", "expired"))),
+        value(&recorded, evictions, &[("cause", "expired")]),
         Some(1.0)
     );
-    assert_eq!(value(&recorded, "regate53_cache_entries", None), Some(0.0));
+    assert_eq!(value(&recorded, "regate53_cache_entries", &[]), Some(0.0));
 }
 
 #[test]
@@ -236,7 +191,7 @@ fn counts_only_recent_cached_warmable_entries_as_warm() {
     });
 
     assert_eq!(
-        value(&recorded, "regate53_cache_warm_entries", None),
+        value(&recorded, "regate53_cache_warm_entries", &[]),
         Some(1.0)
     );
 }

@@ -1,8 +1,10 @@
 use hickory_proto::op::{MessageType, Query};
 use hickory_proto::rr::{DNSClass, Name};
-use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 
 use super::*;
+use crate::metrics_testing::{counted, recorded};
+
+const SYNTHESIZED: &str = "regate53_synthesized_replies_total";
 
 const NAME: &str = "example.com.";
 const ID: u16 = 0x1234;
@@ -68,7 +70,9 @@ fn an_operation_this_server_does_not_perform_gets_notimp() {
         assert!(reply.answers.is_empty(), "{opcode}");
         assert_eq!(reply.metadata.message_type, MessageType::Response);
         assert_eq!(reply.metadata.id, ID);
-        assert!(reply.metadata.recursion_available);
+        // An UPDATE's header carries Z bits here, which must be zero.
+        assert!(!reply.metadata.recursion_available, "{opcode}");
+        assert!(!reply.metadata.recursion_desired, "{opcode}");
     }
 }
 
@@ -139,30 +143,10 @@ fn a_client_that_sent_no_opt_record_gets_none_back() {
 /// Writes one reply into a recorder of its own and reads back what it
 /// counted under `reason`.
 fn synthesized_count(query: &Message, reason: &str) -> u64 {
-    let recorder = DebuggingRecorder::new();
-    let snapshotter = recorder.snapshotter();
-    ::metrics::with_local_recorder(&recorder, || {
+    let recorded = recorded(|| {
         let _reply = reply(query);
     });
-    snapshotter
-        .snapshot()
-        .into_vec()
-        .into_iter()
-        .find_map(|(key, _, _, value)| {
-            let key = key.key();
-            let has_reason = key
-                .labels()
-                .any(|label| label.key() == "reason" && label.value() == reason);
-            match value {
-                DebugValue::Counter(count)
-                    if key.name() == "regate53_synthesized_replies_total" && has_reason =>
-                {
-                    Some(count)
-                }
-                _ => None,
-            }
-        })
-        .unwrap_or_default()
+    counted(&recorded, SYNTHESIZED, &[("reason", reason)])
 }
 
 #[test]
