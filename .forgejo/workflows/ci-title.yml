@@ -12,4 +12,4 @@ on:
 
 jobs:
   call:
-    uses: hcf-zone/hcf-workflows/.forgejo/workflows/ci-title.yml@v2.0.3
+    uses: hcf-zone/hcf-workflows/.forgejo/workflows/ci-title.yml@v2.0.4
