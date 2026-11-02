@@ -11,7 +11,7 @@ on:
 
 jobs:
   call:
-    uses: hcf-zone/hcf-workflows/.forgejo/workflows/cd-release.yml@v2.0.4
+    uses: hcf-zone/hcf-workflows/.forgejo/workflows/cd-release.yml@v2.0.6
     with:
       runner_label: rust
       build_command: cargo build --release --locked
