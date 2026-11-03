@@ -99,8 +99,8 @@ fn a_pick_skips_blocked_members_and_takes_what_is_left() {
 fn an_empty_family_picks_nothing() {
     let edge_pool = edge_pool(2);
 
-    assert!(edge_pool.pick_v4(2).is_empty());
-    assert!(edge_pool.pick_v6(2).is_empty());
+    assert_eq!(edge_pool.pick_v4(2), [] as [Ipv4Addr; 0]);
+    assert_eq!(edge_pool.pick_v6(2), [] as [Ipv6Addr; 0]);
 }
 
 /// `policy` picks through one clone while the maintenance task publishes
@@ -383,7 +383,7 @@ async fn fills_the_pool_from_the_published_ranges() {
     edge_pool.maintain().await;
 
     let picked = edge_pool.pick_v4(2);
-    assert!(!picked.is_empty());
+    assert_ne!(picked, [] as [Ipv4Addr; 0]);
     assert!(
         picked
             .iter()

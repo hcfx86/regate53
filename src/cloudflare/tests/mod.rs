@@ -73,7 +73,7 @@ fn contains_nothing_before_the_first_fetch() {
     let cloudflare_ranges = cloudflare_ranges(&[IPS_V4]);
 
     assert!(!cloudflare_ranges.contains(addr("104.16.0.1")));
-    assert!(cloudflare_ranges.sample_v4(4).is_empty());
+    assert_eq!(cloudflare_ranges.sample_v4(4), [] as [Ipv4Addr; 0]);
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn no_ipv4_ranges_sample_nothing() {
     let cloudflare_ranges = cloudflare_ranges(&[IPS_V4]);
     cloudflare_ranges.publish(&mut [None], vec![Ok(vec![net("2606:4700::/32")])]);
 
-    assert!(cloudflare_ranges.sample_v4(4).is_empty());
+    assert_eq!(cloudflare_ranges.sample_v4(4), [] as [Ipv4Addr; 0]);
 }
 
 #[test]

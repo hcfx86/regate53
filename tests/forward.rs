@@ -368,7 +368,7 @@ async fn truncates_a_share_of_the_replies_it_withholds() {
     }
 
     let truncated = truncated.expect("a reply over the limit should be truncated");
-    assert!(truncated.answers.is_empty());
+    assert_eq!(truncated.answers, []);
     assert!(truncated.metadata.recursion_available);
 
     // The retry it asks for answers in full.

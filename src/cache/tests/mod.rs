@@ -278,5 +278,5 @@ fn a_key_whose_value_turns_unwarmable_is_no_longer_due() {
 
     cache.refresh("a", 100, MINUTE);
 
-    assert!(cache.due_for_refresh(MINUTE).is_empty());
+    assert_eq!(cache.due_for_refresh(MINUTE), [] as [&str; 0]);
 }

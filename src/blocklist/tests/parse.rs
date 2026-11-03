@@ -12,7 +12,7 @@ fn parses_both_families_without_a_final_newline() {
         parsed.addrs,
         [addr("104.16.93.114"), addr("2606:4700:10::6814:183a")]
     );
-    assert!(parsed.invalid_lines.is_empty());
+    assert_eq!(parsed.invalid_lines, []);
 }
 
 #[test]
@@ -20,15 +20,15 @@ fn skips_blank_lines_and_trims_padding() {
     let parsed = blocked_addrs("\n  188.114.96.5 \r\n\n\t2606:4700::1\n");
 
     assert_eq!(parsed.addrs, [addr("188.114.96.5"), addr("2606:4700::1")]);
-    assert!(parsed.invalid_lines.is_empty());
+    assert_eq!(parsed.invalid_lines, []);
 }
 
 #[test]
 fn an_empty_body_lists_nothing_and_nothing_invalid() {
     let parsed = blocked_addrs("");
 
-    assert!(parsed.addrs.is_empty());
-    assert!(parsed.invalid_lines.is_empty());
+    assert_eq!(parsed.addrs, [] as [IpAddr; 0]);
+    assert_eq!(parsed.invalid_lines, []);
 }
 
 #[test]

@@ -221,7 +221,7 @@ fn a_rewrite_clears_authentic_data_and_edns_options() {
 
     assert!(!reply.metadata.authentic_data);
     let edns = reply.edns.unwrap();
-    assert!(edns.options().as_ref().is_empty());
+    assert_eq!(edns.options().as_ref(), []);
     assert_eq!(edns.max_payload(), 1232);
     assert!(edns.flags().dnssec_ok);
 }

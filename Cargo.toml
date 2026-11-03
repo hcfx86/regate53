@@ -2,7 +2,7 @@
 name = "regate53"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.99"
 description = "DNS forwarder that swaps blocked Cloudflare edge IPs for working ones"
 license = "GPL-3.0-or-later"
 publish = false

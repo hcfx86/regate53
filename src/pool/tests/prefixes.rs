@@ -56,7 +56,7 @@ fn sampling_draws_from_every_prefix() {
 
 #[test]
 fn no_prefixes_sample_nothing() {
-    assert!(sample(&[], 4).is_empty());
+    assert_eq!(sample(&[], 4), [] as [Ipv6Addr; 0]);
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn each_prefix_is_recorded_once_until_taken() {
         sighted.take(),
         [prefix("2606:4700:20::"), prefix("2606:4700::")]
     );
-    assert!(sighted.take().is_empty());
+    assert_eq!(sighted.take(), []);
     sighted.record(v6("2606:4700:20::3"));
     assert_eq!(sighted.take(), [prefix("2606:4700:20::")]);
 }

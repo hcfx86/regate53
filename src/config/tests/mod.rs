@@ -65,8 +65,8 @@ fn parse_error(toml_text: &str) -> String {
 fn example_config_is_valid() {
     let config: Config = EXAMPLE.parse().unwrap();
 
-    assert!(!config.server().listen.is_empty());
-    assert!(!config.upstream().servers.is_empty());
+    assert_ne!(config.server().listen, []);
+    assert_ne!(config.upstream().servers, []);
 }
 
 #[test]

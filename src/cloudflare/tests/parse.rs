@@ -31,7 +31,7 @@ fn skips_blank_lines_and_trims_padding() {
 
 #[test]
 fn an_empty_body_has_no_ranges() {
-    assert!(ranges("\n \n").unwrap().is_empty());
+    assert_eq!(ranges("\n \n").unwrap(), []);
 }
 
 #[test]
