@@ -1,6 +1,6 @@
 use metrics::{Unit, counter, describe_counter};
 
-use super::{Refusal, ReplyKind};
+use super::ReplyKind;
 
 const RATE_LIMITED: &str = "regate53_rate_limited_total";
 const COLLISIONS: &str = "regate53_rate_limit_collisions_total";
@@ -9,7 +9,7 @@ pub(super) fn describe() {
     describe_counter!(
         RATE_LIMITED,
         Unit::Count,
-        "Replies the rate limit withheld, by what became of them and which budget ran out."
+        "Replies the rate limit truncated, by which budget ran out."
     );
     describe_counter!(
         COLLISIONS,
@@ -18,24 +18,12 @@ pub(super) fn describe() {
     );
 }
 
-pub(super) fn limited(refusal: Refusal, kind: ReplyKind) {
-    counter!(
-        RATE_LIMITED,
-        "action" => action_label(refusal),
-        "budget" => budget_label(kind),
-    )
-    .increment(1);
+pub(super) fn limited(kind: ReplyKind) {
+    counter!(RATE_LIMITED, "budget" => budget_label(kind)).increment(1);
 }
 
 pub(super) fn collided() {
     counter!(COLLISIONS).increment(1);
-}
-
-fn action_label(refusal: Refusal) -> &'static str {
-    match refusal {
-        Refusal::Truncate => "truncated",
-        Refusal::Drop => "dropped",
-    }
 }
 
 fn budget_label(kind: ReplyKind) -> &'static str {

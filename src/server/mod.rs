@@ -28,6 +28,12 @@ pub(crate) use tls::CertificateReloader;
 /// The value hickory's own tests use; nothing here has called for more.
 const TCP_RESPONSE_QUEUE: usize = 32;
 
+/// How much of an inbound UDP query is read, which RFC 6891 §6.2.5
+/// recommends sizing at 4096. `server.udp_payload_max` bounds replies and is
+/// no limit on what a client may ask: a query padded for privacy (RFC 8467)
+/// outgrows it while still deserving an answer.
+const UDP_RECEIVE_BUFFER: u16 = 4_096;
+
 /// The kernel caps this at `net.core.somaxconn`, so the system's limit
 /// applies and operators tune it with `sysctl`.
 const TCP_BACKLOG: i32 = i32::MAX;
@@ -269,7 +275,7 @@ impl<F: Forward> Listener<F> {
         let mut hickory_server = HickoryServer::new(self.handler);
         let registered = match self.socket {
             BoundSocket::Udp(socket) => {
-                hickory_server.register_socket(socket);
+                hickory_server.register_socket(socket, UDP_RECEIVE_BUFFER);
                 Ok(())
             }
             BoundSocket::Tcp {

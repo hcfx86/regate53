@@ -160,13 +160,11 @@ pub(crate) async fn start(servers: &str, upstream_timeout: &str) -> RunningForwa
 }
 
 /// A forwarder limiting every client to one reply a second of each kind, so
-/// `window` is also its burst, with one refusal in `slip` truncated, or none
-/// when `slip` is 0.
+/// `window` is also its burst.
 pub(crate) async fn start_rate_limited(
     servers: &str,
     upstream_timeout: &str,
     window: &str,
-    slip: u32,
 ) -> RunningForwarder {
     let dns_addr = local(free_port());
     let metrics_addr = local(free_port());
@@ -183,9 +181,23 @@ pub(crate) async fn start_rate_limited(
             responses_per_second = 1
             negative_responses_per_second = 1
             window = \"{window}\"
-            slip = {slip}
             "
         ),
+    );
+    start_with(&config_text, dns_addr, metrics_addr).await
+}
+
+/// A forwarder whose UDP replies are capped at `udp_payload_max` bytes.
+pub(crate) async fn start_with_udp_payload_max(
+    servers: &str,
+    udp_payload_max: u16,
+) -> RunningForwarder {
+    let dns_addr = local(free_port());
+    let metrics_addr = local(free_port());
+    let config_text = edited(
+        &config_toml(&format!(r#"["{dns_addr}"]"#), servers, "2s", metrics_addr),
+        "tcp_idle_timeout = \"5s\"",
+        &format!("tcp_idle_timeout = \"5s\"\n        udp_payload_max = {udp_payload_max}"),
     );
     start_with(&config_text, dns_addr, metrics_addr).await
 }
@@ -229,6 +241,16 @@ pub(crate) fn query(id: u16, name: &str) -> Message {
     message
         .queries
         .push(Query::new(Name::from_ascii(name).unwrap(), RecordType::A));
+    message
+}
+
+/// A query for `name` advertising `max_payload` as what the client can
+/// reassemble.
+pub(crate) fn query_advertising(id: u16, name: &str, max_payload: u16) -> Message {
+    let mut message = query(id, name);
+    let mut edns = Edns::new();
+    edns.set_max_payload(max_payload);
+    message.set_edns(edns);
     message
 }
 
@@ -378,6 +400,17 @@ pub(crate) async fn ask_udp_within(
     request: &Message,
     wait: Duration,
 ) -> Option<Message> {
+    let reply = ask_udp_bytes(server, request, wait).await?;
+    Some(Message::from_vec(&reply).unwrap())
+}
+
+/// The reply to `request` as it arrived, for the cases where its length on
+/// the wire is what matters.
+pub(crate) async fn ask_udp_bytes(
+    server: SocketAddr,
+    request: &Message,
+    wait: Duration,
+) -> Option<Vec<u8>> {
     // The client socket has to be of the same family as the server address.
     let client_addr = if server.is_ipv4() {
         "127.0.0.1:0"
@@ -390,12 +423,13 @@ pub(crate) async fn ask_udp_within(
         .await
         .unwrap();
 
-    let mut buf = vec![0_u8; 4096];
-    let len = timeout(wait, client_socket.recv(&mut buf))
+    let mut reply = vec![0_u8; 4096];
+    let len = timeout(wait, client_socket.recv(&mut reply))
         .await
         .ok()?
         .unwrap();
-    Some(Message::from_vec(&buf[..len]).unwrap())
+    reply.truncate(len);
+    Some(reply)
 }
 
 /// The head and body of a plain HTTP/1.1 GET.

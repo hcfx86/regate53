@@ -6,8 +6,6 @@ use metrics::{
     Unit, counter, describe_counter, describe_gauge, describe_histogram, gauge, histogram,
 };
 
-use super::handler::Delivery;
-
 const RESPONSES: &str = "regate53_responses_total";
 const QUERY_DURATION: &str = "regate53_query_duration_seconds";
 const UDP_PAYLOAD_CAPPED: &str = "regate53_udp_payload_capped_total";
@@ -25,12 +23,12 @@ pub(super) fn describe() {
     describe_counter!(
         RESPONSES,
         Unit::Count,
-        "Replies built, by transport, response code and whether they were sent."
+        "Replies built, by transport and response code."
     );
     describe_histogram!(
         QUERY_DURATION,
         Unit::Seconds,
-        "Time from a query being handled to its reply being sent."
+        "Time from a query being handled to its reply being encoded."
     );
     describe_counter!(
         UDP_PAYLOAD_CAPPED,
@@ -49,13 +47,12 @@ pub(super) fn describe() {
     );
 }
 
-pub(super) fn reply(protocol: Protocol, code: ResponseCode, delivery: Delivery, elapsed: Duration) {
+pub(super) fn reply(protocol: Protocol, code: ResponseCode, elapsed: Duration) {
     let transport = transport_label(protocol);
     counter!(
         RESPONSES,
         "transport" => transport,
         "rcode" => rcode_label(code),
-        "outcome" => delivery_label(delivery),
     )
     .increment(1);
     histogram!(QUERY_DURATION, "transport" => transport).record(elapsed);
@@ -79,14 +76,6 @@ pub(super) fn certificate_loaded() {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     gauge!(TLS_CERTIFICATE_LOADED_TIMESTAMP).set(now.as_secs_f64());
-}
-
-fn delivery_label(delivery: Delivery) -> &'static str {
-    match delivery {
-        Delivery::Sent => "sent",
-        Delivery::Unsent => "unsent",
-        Delivery::Dropped => "dropped",
-    }
 }
 
 fn transport_label(protocol: Protocol) -> &'static str {

@@ -140,12 +140,11 @@ fn one_reply_limiter() -> RateLimiter {
         responses_per_second: NonZeroU32::new(1).unwrap(),
         negative_responses_per_second: NonZeroU32::new(1).unwrap(),
         window: Duration::from_secs(1),
-        slip: 0,
     })
 }
 
 /// What the budget says about `count` answers to `request` in a row, as a
-/// string of `s` for sent and `d` for dropped.
+/// string of `s` for sent and `t` for truncated.
 fn decisions(
     rate_limiter: Option<&RateLimiter>,
     request: &Request,
@@ -155,9 +154,8 @@ fn decisions(
     (0..count)
         .map(
             |_| match admit(rate_limiter, request, client_cookie, ReplyKind::Answer) {
-                None => 's',
-                Some(Refusal::Truncate) => 't',
-                Some(Refusal::Drop) => 'd',
+                Admission::Send => 's',
+                Admission::Truncate => 't',
             },
         )
         .collect()
@@ -184,7 +182,7 @@ async fn a_udp_client_over_its_budget_is_refused() {
 
     let decided = decisions(Some(&rate_limiter), &request, ClientCookie::Absent, 2);
 
-    assert_eq!(decided, "sd");
+    assert_eq!(decided, "st");
 }
 
 /// The point of cookies: a client that proved its address can't be aiming
@@ -217,7 +215,7 @@ async fn an_unproven_cookie_earns_no_exemption() {
 
         let decided = decisions(Some(&rate_limiter), &request, client_cookie, 2);
 
-        assert_eq!(decided, "sd", "{client_cookie:?}");
+        assert_eq!(decided, "st", "{client_cookie:?}");
     }
 }
 

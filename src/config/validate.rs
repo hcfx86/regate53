@@ -182,7 +182,6 @@ fn ratelimit_settings(section: Option<RateLimitSection>) -> Result<Option<rateli
                     window,
                 )?,
                 window,
-                slip: section.slip,
             })
         })
         .transpose()

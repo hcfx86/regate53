@@ -11,7 +11,7 @@ mod common;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{Edns, MessageType, OpCode, ResponseCode};
+use hickory_proto::op::{Edns, Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::RecordType;
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use regate53::Config;
@@ -115,14 +115,8 @@ async fn records_replies_over_dot_and_doh() {
     ask_dot(encrypted_forwarder.tls_addr, &query(1, SMALL)).await;
     ask_doh(encrypted_forwarder.https_addr, &query(2, SMALL)).await;
     let expected: [(&str, &[(&str, &str)]); 3] = [
-        (
-            "regate53_responses_total",
-            &[("transport", "tls"), ("outcome", "sent")],
-        ),
-        (
-            "regate53_responses_total",
-            &[("transport", "https"), ("outcome", "sent")],
-        ),
+        ("regate53_responses_total", &[("transport", "tls")]),
+        ("regate53_responses_total", &[("transport", "https")]),
         ("regate53_tls_certificate_loaded_timestamp_seconds", &[]),
     ];
     let scraped = scrape_until(&encrypted_forwarder.forwarder, |scraped| {
@@ -181,61 +175,50 @@ async fn answers_servfail_when_no_upstream_responds() {
 }
 
 /// A budget of 3 replies, spent on a burst, after which UDP clients are sent
-/// nothing while TCP still answers: the transports that proved their address
-/// are never limited.
+/// an empty reply with TC while TCP still answers in full: the transports
+/// that proved their address are never limited.
 #[tokio::test]
-async fn withholds_udp_replies_over_the_rate_limit() {
+async fn truncates_udp_replies_over_the_rate_limit() {
     let upstream_port = free_port();
     spawn_stub_upstream(upstream_port);
-    let forwarder = start_rate_limited(&servers(&[upstream_port]), "2s", "3s", 0).await;
+    let forwarder = start_rate_limited(&servers(&[upstream_port]), "2s", "3s").await;
 
     let mut answered = 0;
-    let mut withheld = 0;
+    let mut truncated = 0;
     for id in 1..=8 {
-        let reply = ask_udp_within(
+        let reply = ask_udp(
             forwarder.dns_addr,
             &query(id, SMALL),
             Duration::from_millis(100),
         )
         .await;
-        match reply {
-            Some(reply) => {
-                assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
-                answered += 1;
-            }
-            None => withheld += 1,
+        assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+        if reply.metadata.truncation {
+            // Empty, so it amplifies nothing, and still RA.
+            assert_eq!(reply.answers, []);
+            assert!(reply.metadata.recursion_available);
+            truncated += 1;
+        } else {
+            answered += 1;
         }
     }
     assert!(answered >= 3, "answered {answered} of 8");
-    assert!(withheld >= 3, "withheld {withheld} of 8");
+    assert!(truncated >= 3, "truncated {truncated} of 8");
 
-    // The same client over TCP, with its UDP budget spent.
+    // The retry a truncated reply asks for, with the UDP budget spent.
     let over_tcp = ask_tcp(forwarder.dns_addr, &query(9, SMALL)).await;
     assert_eq!(over_tcp.metadata.response_code, ResponseCode::NoError);
+    assert_eq!(over_tcp.answers.len(), 1);
 
-    // Floors, not totals: the recorder is process-wide and these tests run
-    // at once, so another test's drops land in the same series. What this one
-    // guarantees is the three it withheld above.
-    let scraped = scrape(&forwarder).await;
-    let dropped = sample(
-        &scraped,
+    // A floor, not a total: the recorder is process-wide and these tests run
+    // at once, so another test's refusals land in the same series. What this
+    // one guarantees is the three it truncated above.
+    let limited = sample(
+        &scrape(&forwarder).await,
         "regate53_rate_limited_total",
-        &[("action", "dropped"), ("budget", "responses")],
+        &[("budget", "responses")],
     );
-    assert!(dropped.is_some_and(|dropped| dropped >= 3.0), "{dropped:?}");
-    let as_responses = sample(
-        &scraped,
-        "regate53_responses_total",
-        &[
-            ("transport", "udp"),
-            ("rcode", "noerror"),
-            ("outcome", "dropped"),
-        ],
-    );
-    assert!(
-        as_responses.is_some_and(|dropped| dropped >= 3.0),
-        "{as_responses:?}"
-    );
+    assert!(limited.is_some_and(|limited| limited >= 3.0), "{limited:?}");
 
     forwarder.stop().await;
 }
@@ -244,37 +227,36 @@ async fn withholds_udp_replies_over_the_rate_limit() {
 /// so SERVFAIL is charged too — to the negative budget, since it names
 /// nothing.
 #[tokio::test]
-async fn withholds_error_replies_over_the_rate_limit() {
+async fn truncates_error_replies_over_the_rate_limit() {
     // Nothing listening upstream, so every query ends in SERVFAIL.
-    let forwarder = start_rate_limited(&servers(&[free_port()]), "50ms", "1s", 0).await;
+    let forwarder = start_rate_limited(&servers(&[free_port()]), "50ms", "1s").await;
 
     let mut codes = Vec::new();
-    let mut withheld = 0;
+    let mut truncated = 0;
     for id in 1..=5 {
-        let reply = ask_udp_within(
+        let reply = ask_udp(
             forwarder.dns_addr,
             &query(id, SMALL),
             Duration::from_millis(150),
         )
         .await;
-        match reply {
-            Some(reply) => codes.push(reply.metadata.response_code),
-            None => withheld += 1,
+        codes.push(reply.metadata.response_code);
+        if reply.metadata.truncation {
+            truncated += 1;
         }
     }
     assert!(
         codes.iter().all(|code| *code == ResponseCode::ServFail),
         "{codes:?}"
     );
-    assert!(withheld >= 3, "withheld {withheld} of 5");
+    assert!(truncated >= 3, "truncated {truncated} of 5");
 
-    let scraped = scrape(&forwarder).await;
-    let dropped = sample(
-        &scraped,
+    let limited = sample(
+        &scrape(&forwarder).await,
         "regate53_rate_limited_total",
-        &[("action", "dropped"), ("budget", "negative")],
+        &[("budget", "negative")],
     );
-    assert!(dropped.is_some_and(|dropped| dropped >= 3.0), "{dropped:?}");
+    assert!(limited.is_some_and(|limited| limited >= 3.0), "{limited:?}");
 
     forwarder.stop().await;
 }
@@ -285,7 +267,7 @@ async fn withholds_error_replies_over_the_rate_limit() {
 async fn a_cookie_from_the_client_lifts_the_rate_limit() {
     let upstream_port = free_port();
     spawn_stub_upstream(upstream_port);
-    let forwarder = start_rate_limited(&servers(&[upstream_port]), "2s", "1s", 0).await;
+    let forwarder = start_rate_limited(&servers(&[upstream_port]), "2s", "1s").await;
     let wait = Duration::from_millis(200);
 
     // A client cookie alone earns the server cookie, but no exemption yet.
@@ -345,35 +327,35 @@ async fn a_cookie_of_an_invalid_length_is_a_formerr() {
     forwarder.stop().await;
 }
 
-/// Over the limit with `slip` set, a share of replies goes out empty with TC
-/// so a real client behind the same prefix retries over TCP.
+/// `server.udp_payload_max` has to bound the reply on the wire, not only the
+/// size advertised back: a spoofed query would otherwise aim its client's
+/// whole advertised size at whatever source it named.
 #[tokio::test]
-async fn truncates_a_share_of_the_replies_it_withholds() {
+async fn caps_a_udp_reply_at_the_configured_payload_ceiling() {
     let upstream_port = free_port();
     spawn_stub_upstream(upstream_port);
-    let forwarder = start_rate_limited(&servers(&[upstream_port]), "2s", "1s", 1).await;
+    let forwarder = start_with_udp_payload_max(&servers(&[upstream_port]), 512).await;
 
-    // A burst of 1, so with `slip = 1` every reply after it is truncated.
-    let mut truncated = None;
-    for id in 1..=3 {
-        let reply = ask_udp_within(
-            forwarder.dns_addr,
-            &query(id, SMALL),
-            Duration::from_millis(100),
-        )
-        .await;
-        if let Some(reply) = reply.filter(|reply| reply.metadata.truncation) {
-            truncated = Some(reply);
-        }
-    }
+    // The client and the stub upstream both advertise 4096, so the ceiling is
+    // the only thing that can lower this reply.
+    let reply = ask_udp_bytes(
+        forwarder.dns_addr,
+        &query_advertising(1, LARGE, 4096),
+        Duration::from_secs(2),
+    )
+    .await
+    .expect("a truncated reply is still a reply");
 
-    let truncated = truncated.expect("a reply over the limit should be truncated");
-    assert_eq!(truncated.answers, []);
-    assert!(truncated.metadata.recursion_available);
+    assert!(reply.len() <= 512, "reply was {} bytes", reply.len());
+    let reply = Message::from_vec(&reply).unwrap();
+    assert!(reply.metadata.truncation);
+    // RFC 6891 §7: the OPT record survives truncation, carrying the size the
+    // ceiling settled on.
+    assert_eq!(reply.edns.map(|edns| edns.max_payload()), Some(512));
 
-    // The retry it asks for answers in full.
-    let over_tcp = ask_tcp(forwarder.dns_addr, &query(9, SMALL)).await;
-    assert_eq!(over_tcp.answers.len(), 1);
+    // The retry it asks for carries every record.
+    let over_tcp = ask_tcp(forwarder.dns_addr, &query_advertising(2, LARGE, 4096)).await;
+    assert_eq!(over_tcp.answers.len(), 40);
 
     forwarder.stop().await;
 }
@@ -664,11 +646,7 @@ async fn records_replies_and_exhausted_upstreams() {
     let expected: [(&str, &[(&str, &str)]); 3] = [
         (
             "regate53_responses_total",
-            &[
-                ("transport", "udp"),
-                ("rcode", "servfail"),
-                ("outcome", "sent"),
-            ],
+            &[("transport", "udp"), ("rcode", "servfail")],
         ),
         (
             "regate53_query_duration_seconds_count",

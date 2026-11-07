@@ -2,8 +2,8 @@
 //! stream of replies at someone else.
 //!
 //! A token bucket per client prefix, charged one token per reply. Over the
-//! limit, a share of replies goes out truncated so a real client behind the
-//! same prefix retries over TCP, and the rest are dropped.
+//! limit, replies go out truncated so a real client behind the same prefix
+//! retries over TCP while a spoofed source is sent nothing it can use.
 
 mod metrics;
 
@@ -40,9 +40,6 @@ pub(crate) struct Settings {
     /// once, which is what the bucket holds. Never zero, and never so short
     /// that either rate leaves a budget holding under one reply.
     pub(crate) window: Duration,
-    /// One refusal in this many is truncated rather than dropped; 0 drops
-    /// every one.
-    pub(crate) slip: u32,
 }
 
 /// What a reply says, which picks the budget it is charged to.
@@ -56,13 +53,14 @@ pub(crate) enum ReplyKind {
     Negative,
 }
 
-/// What became of a reply its client's budget turned away.
+/// What a client's prefix budget says about a reply.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
-pub(crate) enum Refusal {
-    /// Sent empty, with TC set.
+pub(crate) enum Admission {
+    /// Send it as it stands.
+    Send,
+    /// Send it empty, with TC set.
     Truncate,
-    Drop,
 }
 
 #[derive(Debug)]
@@ -86,11 +84,11 @@ impl RateLimiter {
         }
     }
 
-    /// Charges a reply of `kind` to `client`'s prefix: how the prefix's
-    /// budget turned it away, or `None` to send it.
+    /// Charges a reply of `kind` to `client`'s prefix and reports what the
+    /// prefix's budget leaves of it.
     ///
     /// Deciding and spending are one step, so asking has already spent.
-    pub(crate) fn admit(&self, client: IpAddr, kind: ReplyKind) -> Option<Refusal> {
+    pub(crate) fn admit(&self, client: IpAddr, kind: ReplyKind) -> Admission {
         let prefix = prefix_of(client);
         let index =
             usize::try_from(self.bucket_hasher.hash_one(prefix) % self.buckets.len() as u64)
@@ -106,14 +104,14 @@ impl RateLimiter {
             metrics::collided();
             *bucket = Bucket::new(prefix, now);
         }
-        let refusal = bucket.charge(kind, &self.settings, now);
+        let admission = bucket.charge(kind, &self.settings, now);
         // The recorder takes locks of its own, so this one goes first.
         drop(held);
 
-        if let Some(refusal) = refusal {
-            metrics::limited(refusal, kind);
+        if let Admission::Truncate = admission {
+            metrics::limited(kind);
         }
-        refusal
+        admission
     }
 }
 
@@ -135,23 +133,22 @@ impl Bucket {
         }
     }
 
-    fn charge(&mut self, kind: ReplyKind, settings: &Settings, now: Instant) -> Option<Refusal> {
+    fn charge(&mut self, kind: ReplyKind, settings: &Settings, now: Instant) -> Admission {
         let (budget, per_second) = match kind {
             ReplyKind::Answer => (&mut self.answers, settings.responses_per_second),
             ReplyKind::Negative => (&mut self.negatives, settings.negative_responses_per_second),
         };
-        budget.charge(per_second, settings.window, settings.slip, now)
+        budget.charge(per_second, settings.window, now)
     }
 }
 
-/// One budget's replies left and its run of refusals, which each budget
-/// counts for itself: a client sent the answers it asked for is still owed a
-/// truncated reply for the names it made up.
+/// One budget's replies left, which each budget keeps for itself: a client
+/// sent the answers it asked for is still told to use TCP for the names it
+/// makes up.
 #[derive(Debug)]
 struct Budget {
     left: f64,
     refilled_at: Instant,
-    refused: u32,
 }
 
 impl Budget {
@@ -162,21 +159,12 @@ impl Budget {
         Self {
             left: f64::INFINITY,
             refilled_at,
-            refused: 0,
         }
     }
 
     /// Takes one reply from this budget, refilling it first for the time
     /// since the last charge.
-    ///
-    /// `None` where there was a reply left to take, so it may be sent.
-    fn charge(
-        &mut self,
-        per_second: NonZeroU32,
-        window: Duration,
-        slip: u32,
-        now: Instant,
-    ) -> Option<Refusal> {
+    fn charge(&mut self, per_second: NonZeroU32, window: Duration, now: Instant) -> Admission {
         let burst = f64::from(per_second.get()) * window.as_secs_f64();
         let refill = (now - self.refilled_at).as_secs_f64() * f64::from(per_second.get());
         self.left = (self.left + refill).min(burst);
@@ -184,16 +172,10 @@ impl Budget {
 
         if self.left >= 1.0 {
             self.left -= 1.0;
-            self.refused = 0;
-            return None;
+            return Admission::Send;
         }
 
-        self.refused += 1;
-        if slip != 0 && self.refused.is_multiple_of(slip) {
-            Some(Refusal::Truncate)
-        } else {
-            Some(Refusal::Drop)
-        }
+        Admission::Truncate
     }
 }
 

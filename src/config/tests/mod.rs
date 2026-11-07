@@ -237,7 +237,7 @@ fn parses_optional_ratelimit_section() {
     let toml_text = edited(
         FIXTURE,
         "[metrics]",
-        "[ratelimit]\nresponses_per_second = 20\nnegative_responses_per_second = 5\nwindow = \"15s\"\nslip = 2\n\n[metrics]",
+        "[ratelimit]\nresponses_per_second = 20\nnegative_responses_per_second = 5\nwindow = \"15s\"\n\n[metrics]",
     );
 
     let config: Config = toml_text.parse().unwrap();
@@ -248,7 +248,6 @@ fn parses_optional_ratelimit_section() {
             responses_per_second: NonZeroU32::new(20).unwrap(),
             negative_responses_per_second: NonZeroU32::new(5).unwrap(),
             window: Duration::from_secs(15),
-            slip: 2,
         })
     );
 }

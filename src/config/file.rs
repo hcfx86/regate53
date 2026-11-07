@@ -145,7 +145,6 @@ pub(super) struct RateLimitSection {
     pub(super) negative_responses_per_second: u32,
     #[serde(with = "humantime_serde")]
     pub(super) window: Duration,
-    pub(super) slip: u32,
 }
 
 /// Builds `telemetry`'s settings. Optional: omitting it disables trace

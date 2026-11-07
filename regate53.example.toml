@@ -98,10 +98,6 @@ listen = "127.0.0.1:30154"
 # # rate times it must come to at least one whole reply, or that budget could
 # # never spend one; zero is rejected.
 # window = "15s"
-# # One reply in this many over the limit is sent truncated instead of
-# # dropped, so a real client sharing the prefix retries over TCP and still
-# # resolves; 0 drops every one.
-# slip = 2
 
 # Optional: omit this section to disable trace export.
 # [opentelemetry]

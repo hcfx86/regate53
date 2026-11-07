@@ -127,7 +127,7 @@ fn rejects_zero_sizes() {
 
 /// The whole section, so a bad value inside it is reported rather than
 /// quietly leaving the limit off.
-const RATELIMIT_SECTION: &str = "[ratelimit]\nresponses_per_second = 20\nnegative_responses_per_second = 5\nwindow = \"15s\"\nslip = 2\n\n[metrics]";
+const RATELIMIT_SECTION: &str = "[ratelimit]\nresponses_per_second = 20\nnegative_responses_per_second = 5\nwindow = \"15s\"\n\n[metrics]";
 
 fn fixture_with_ratelimit(from: &str, to: &str) -> String {
     let with_section = edited(FIXTURE, "[metrics]", RATELIMIT_SECTION);
@@ -209,17 +209,6 @@ fn accepts_a_budget_holding_exactly_one_reply() {
             .map(|settings| settings.negative_responses_per_second),
         NonZeroU32::new(1)
     );
-}
-
-/// 0 is the setting that drops every reply over the limit rather than
-/// letting a share through truncated.
-#[test]
-fn accepts_a_slip_of_zero() {
-    let config: Config = fixture_with_ratelimit("slip = 2", "slip = 0")
-        .parse()
-        .unwrap();
-
-    assert_eq!(config.ratelimit().map(|settings| settings.slip), Some(0));
 }
 
 /// Padding would otherwise reach `pool` and fail every TLS probe with an

@@ -12,10 +12,10 @@ arc-swap = "1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-# A fork that serves DoH over GET, which upstream hasn't released yet.
-hickory-net = { git = "https://github.com/hcfx86/hickory-dns", branch = "main", version = "0.27.0-alpha.1" }
-hickory-proto = { git = "https://github.com/hcfx86/hickory-dns", branch = "main", version = "0.27.0-alpha.1" }
-hickory-server = { git = "https://github.com/hcfx86/hickory-dns", branch = "main", version = "0.27.0-alpha.1", features = ["metrics", "tls-aws-lc-rs", "https-aws-lc-rs"] }
+# Serving DoH over GET lands in 0.27, which isn't released yet.
+hickory-net = { git = "https://github.com/hickory-dns/hickory-dns", branch = "main", version = "0.27.0-alpha.1" }
+hickory-proto = { git = "https://github.com/hickory-dns/hickory-dns", branch = "main", version = "0.27.0-alpha.1" }
+hickory-server = { git = "https://github.com/hickory-dns/hickory-dns", branch = "main", version = "0.27.0-alpha.1", features = ["metrics", "tls-aws-lc-rs", "https-aws-lc-rs"] }
 http-body-util = "0.1"
 humantime-serde = "1"
 hyper = { version = "1", features = ["server", "http1"] }

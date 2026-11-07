@@ -14,18 +14,16 @@ fn settings() -> Settings {
         responses_per_second: NonZeroU32::new(2).unwrap(),
         negative_responses_per_second: NonZeroU32::new(1).unwrap(),
         window: Duration::from_secs(1),
-        slip: 0,
     }
 }
 
-/// The decisions for `count` replies in a row, as a string of `s`, `t` and
-/// `d`, so a test reads as the pattern it expects.
+/// The decisions for `count` replies in a row, as a string of `s` for sent
+/// and `t` for truncated, so a test reads as the pattern it expects.
 fn decisions(limiter: &RateLimiter, client: IpAddr, kind: ReplyKind, count: usize) -> String {
     (0..count)
         .map(|_| match limiter.admit(client, kind) {
-            None => 's',
-            Some(Refusal::Truncate) => 't',
-            Some(Refusal::Drop) => 'd',
+            Admission::Send => 's',
+            Admission::Truncate => 't',
         })
         .collect()
 }
@@ -34,7 +32,7 @@ fn decisions(limiter: &RateLimiter, client: IpAddr, kind: ReplyKind, count: usiz
 async fn a_client_spends_its_burst_and_is_then_refused() {
     let limiter = RateLimiter::new(settings());
 
-    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 4), "ssdd");
+    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 4), "sstt");
 }
 
 #[tokio::test(start_paused = true)]
@@ -45,7 +43,7 @@ async fn waiting_earns_replies_back_at_the_configured_rate() {
     // 2 a second, so half a second earns exactly one back.
     advance(Duration::from_millis(500)).await;
 
-    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 2), "sd");
+    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 2), "st");
 }
 
 #[tokio::test(start_paused = true)]
@@ -56,7 +54,7 @@ async fn a_bucket_refills_no_further_than_the_burst() {
     advance(Duration::from_secs(60)).await;
 
     // The burst, not 60 seconds' worth.
-    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 3), "ssd");
+    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 3), "sst");
 }
 
 #[tokio::test(start_paused = true)]
@@ -64,7 +62,7 @@ async fn one_client_spending_its_budget_leaves_another_untouched() {
     let limiter = RateLimiter::new(settings());
     let other: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
 
-    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 3), "ssd");
+    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 3), "sst");
 
     assert_eq!(decisions(&limiter, other, ReplyKind::Answer, 2), "ss");
 }
@@ -78,7 +76,7 @@ async fn addresses_in_one_prefix_share_a_budget() {
     for last_octet in 1..=3 {
         let spoofed = IpAddr::V4(Ipv4Addr::new(192, 0, 2, last_octet));
 
-        let expected = if last_octet <= 2 { "s" } else { "d" };
+        let expected = if last_octet <= 2 { "s" } else { "t" };
         assert_eq!(
             decisions(&limiter, spoofed, ReplyKind::Answer, 1),
             expected,
@@ -118,7 +116,7 @@ async fn ipv6_clients_share_a_budget_across_a_56() {
         "ss"
     );
 
-    assert_eq!(decisions(&limiter, inside, ReplyKind::Answer, 1), "d");
+    assert_eq!(decisions(&limiter, inside, ReplyKind::Answer, 1), "t");
     assert_eq!(decisions(&limiter, outside, ReplyKind::Answer, 1), "s");
 }
 
@@ -131,7 +129,7 @@ async fn a_v4_mapped_client_shares_the_v4_budget() {
 
     let mapped: IpAddr = "::ffff:192.0.2.9".parse().unwrap();
 
-    assert_eq!(decisions(&limiter, mapped, ReplyKind::Answer, 1), "d");
+    assert_eq!(decisions(&limiter, mapped, ReplyKind::Answer, 1), "t");
 }
 
 #[tokio::test(start_paused = true)]
@@ -139,47 +137,9 @@ async fn negative_answers_have_a_budget_of_their_own() {
     let limiter = RateLimiter::new(settings());
 
     // Its own burst of 1, spent without touching the answer budget.
-    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Negative, 2), "sd");
+    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Negative, 2), "st");
 
     assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 2), "ss");
-}
-
-#[tokio::test(start_paused = true)]
-async fn slip_truncates_every_nth_refusal() {
-    let limiter = RateLimiter::new(Settings {
-        slip: 2,
-        ..settings()
-    });
-
-    assert_eq!(
-        decisions(&limiter, CLIENT, ReplyKind::Answer, 8),
-        "ssdtdtdt"
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_slip_of_one_truncates_every_refusal() {
-    let limiter = RateLimiter::new(Settings {
-        slip: 1,
-        ..settings()
-    });
-
-    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 4), "sstt");
-}
-
-/// Otherwise a client at its limit for a long stretch would be handed a
-/// truncated reply on its first refusal after every single success.
-#[tokio::test(start_paused = true)]
-async fn a_reply_that_gets_through_restarts_the_slip_count() {
-    let limiter = RateLimiter::new(Settings {
-        slip: 2,
-        ..settings()
-    });
-    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 3), "ssd");
-
-    advance(Duration::from_millis(500)).await;
-
-    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 3), "sdt");
 }
 
 #[tokio::test(start_paused = true)]
@@ -192,15 +152,14 @@ async fn a_first_reply_is_never_refused() {
     assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 1), "s");
 }
 
-/// Each budget counts its own refusals, so a client whose answers keep
-/// getting through is still told to use TCP for the names it makes up.
+/// A client whose answers keep getting through is still told to use TCP for
+/// the names it makes up.
 #[tokio::test(start_paused = true)]
-async fn each_budget_counts_its_refusals_separately() {
+async fn answers_getting_through_do_not_restore_the_negative_budget() {
     let limiter = RateLimiter::new(Settings {
         // A roomy answer budget beside a negative burst of 1, so answers go
         // on being sent for as long as negatives are refused.
         responses_per_second: NonZeroU32::new(10).unwrap(),
-        slip: 2,
         ..settings()
     });
     let mut decided = String::new();
@@ -210,9 +169,9 @@ async fn each_budget_counts_its_refusals_separately() {
         decided.push_str(&decisions(&limiter, CLIENT, ReplyKind::Negative, 1));
     }
 
-    // The second negative refusal is truncated; a count the answers shared
-    // would have been reset by each of them and never reach `slip`.
-    assert_eq!(decided, "sssdst");
+    // One negative gets through, and the two after it are truncated however
+    // many answers were sent in between.
+    assert_eq!(decided, "ssstst");
 }
 
 const COLLISIONS: &str = "regate53_rate_limit_collisions_total";
@@ -250,27 +209,14 @@ async fn one_bucket_is_enough_for_a_client_that_keeps_asking() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_withheld_reply_is_counted_by_action_and_budget() {
-    let limiter = RateLimiter::new(Settings {
-        slip: 2,
-        ..settings()
-    });
+async fn a_truncated_reply_is_counted_against_its_budget() {
+    let limiter = RateLimiter::new(settings());
 
     let recorded = recorded(|| {
-        assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 4), "ssdt");
+        assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 4), "sstt");
     });
 
-    for action in ["dropped", "truncated"] {
-        assert_eq!(
-            counted(
-                &recorded,
-                LIMITED,
-                &[("action", action), ("budget", "responses")]
-            ),
-            1,
-            "{action}"
-        );
-    }
+    assert_eq!(counted(&recorded, LIMITED, &[("budget", "responses")]), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -279,7 +225,7 @@ async fn the_negative_budget_is_counted_as_its_own() {
 
     let recorded = recorded(|| {
         // A burst of 1, so the other two are withheld.
-        assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Negative, 3), "sdd");
+        assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Negative, 3), "stt");
     });
 
     assert_eq!(counted(&recorded, LIMITED, &[("budget", "negative")]), 2);
@@ -308,7 +254,7 @@ async fn the_limiter_works_without_a_paused_clock() {
     });
 
     // A burst of 2, then a wait long enough to earn one back.
-    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 3), "ssd");
+    assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 3), "sst");
     sleep(Duration::from_millis(40)).await;
 
     assert_eq!(decisions(&limiter, CLIENT, ReplyKind::Answer, 1), "s");

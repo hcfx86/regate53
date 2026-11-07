@@ -185,14 +185,18 @@ impl Upstream {
         .await
         .map_err(|source| UpstreamError::Connect { server, source })?;
 
-        first_response(server, tcp_exchange.send(request)).await
+        tcp_exchange
+            .send(request)
+            .await
+            .map(DnsResponse::into_message)
+            .map_err(|source| UpstreamError::Query { server, source })
     }
 }
 
 /// The first response from `stream`, or why there wasn't one.
 ///
-/// A query gets one answer; hickory uses a stream because zone transfers get
-/// several.
+/// A query gets one answer; hickory's UDP sender yields a stream because zone
+/// transfers get several.
 async fn first_response(
     server: SocketAddr,
     stream: impl Stream<Item = std::result::Result<DnsResponse, NetError>>,
