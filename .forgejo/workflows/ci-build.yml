@@ -14,7 +14,7 @@ on:
 
 jobs:
   call:
-    uses: hcf-zone/hcf-workflows/.forgejo/workflows/ci-build.yml@v2.0.6
+    uses: hcf-zone/hcf-workflows/.forgejo/workflows/ci-build.yml@v2.0.7
     with:
       runner_label: rust
       install_build_deps_command: |

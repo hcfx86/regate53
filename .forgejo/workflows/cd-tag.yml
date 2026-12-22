@@ -8,5 +8,5 @@ on:
 
 jobs:
   call:
-    uses: hcf-zone/hcf-workflows/.forgejo/workflows/cd-tag.yml@v2.0.6
+    uses: hcf-zone/hcf-workflows/.forgejo/workflows/cd-tag.yml@v2.0.7
     secrets: inherit
