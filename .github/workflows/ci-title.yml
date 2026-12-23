@@ -1,7 +1,7 @@
 # Thin wrapper around the shared reusable workflow -- see hcf-workflows for
-# the actual logic (identical for every hcf-zone project, no inputs).
+# the actual logic (identical for every hcfx86 project, no inputs).
 #
-# Branch protection on main requires `ci-title / check (pull_request)`.
+# The ruleset on main requires `ci-title / check`.
 name: ci-title
 
 on:
@@ -10,6 +10,8 @@ on:
     # tied to the head commit, so each push needs its own.
     types: [opened, edited, synchronize, reopened]
 
+permissions: {}
+
 jobs:
-  call:
-    uses: hcf-zone/hcf-workflows/.forgejo/workflows/ci-title.yml@v2.0.7
+  ci-title:
+    uses: hcfx86/hcf-workflows/.github/workflows/ci-title.yml@v3.0.0

@@ -1,0 +1,33 @@
+# Thin wrapper around the shared reusable workflows -- see hcf-workflows for
+# the actual logic. Edit build_command/binary_path here if the build
+# changes; edit hcf-workflows for anything that should apply to every
+# hcfx86 project.
+#
+# One run tags and releases: a tag pushed with github.token starts no
+# workflows, so a separate on-tag release would never run.
+name: cd-release
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  cd-tag:
+    uses: hcfx86/hcf-workflows/.github/workflows/cd-tag.yml@v3.0.0
+    permissions:
+      contents: write
+
+  cd-release:
+    needs: cd-tag
+    if: needs.cd-tag.outputs.tag != ''
+    uses: hcfx86/hcf-workflows/.github/workflows/cd-release.yml@v3.0.0
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.cd-tag.outputs.tag }}
+      # renovate-image
+      container_image: "rust:1.99.1-trixie"
+      build_command: cargo build --release --locked
+      binary_path: target/release/regate53

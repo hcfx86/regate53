@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "local>hcf-zone/renovate-config"
+    "local>hcfx86/renovate-config"
   ],
   "lockFileMaintenance": {
     "description": "Only a direct dependency's own bump moves Cargo.lock otherwise, so transitive crates, security fixes included, never update. Automerges like the rest: cargo deny check in ci-build gates it on advisories. Titled fix(deps) so the merge tags a release that ships them.",
