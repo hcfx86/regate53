@@ -14,4 +14,4 @@ permissions: {}
 
 jobs:
   ci-title:
-    uses: hcfx86/hcf-workflows/.github/workflows/ci-title.yml@v3.0.0
+    uses: hcfx86/hcf-workflows/.github/workflows/ci-title.yml@v3.0.1

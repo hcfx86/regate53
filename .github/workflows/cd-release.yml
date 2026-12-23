@@ -15,14 +15,14 @@ permissions: {}
 
 jobs:
   cd-tag:
-    uses: hcfx86/hcf-workflows/.github/workflows/cd-tag.yml@v3.0.0
+    uses: hcfx86/hcf-workflows/.github/workflows/cd-tag.yml@v3.0.1
     permissions:
       contents: write
 
   cd-release:
     needs: cd-tag
     if: needs.cd-tag.outputs.tag != ''
-    uses: hcfx86/hcf-workflows/.github/workflows/cd-release.yml@v3.0.0
+    uses: hcfx86/hcf-workflows/.github/workflows/cd-release.yml@v3.0.1
     permissions:
       contents: write
     with:
