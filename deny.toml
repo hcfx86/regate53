@@ -6,7 +6,11 @@ all-features = false
 no-default-features = false
 
 [advisories]
-ignore = []
+ignore = [
+    # humantime is unmaintained (RUSTSEC-2026-0542) and has no safe upgrade.
+    # Only humantime-serde is used, to parse config durations.
+    "RUSTSEC-2026-0542",
+]
 
 [licenses]
 allow = [

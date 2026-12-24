@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use hickory_server::Server as HickoryServer;
+use hickory_server::server::{
+    H2, Server as HickoryServer, Tcp, Tls, Udp, default_tls_server_config,
+};
 use rustls::server::ResolvesServerCert;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
@@ -25,13 +27,12 @@ pub(crate) use error::{Result, ServerError};
 use handler::Handler;
 pub(crate) use tls::CertificateReloader;
 
-/// The value hickory's own tests use; nothing here has called for more.
-const TCP_RESPONSE_QUEUE: usize = 32;
-
 /// How much of an inbound UDP query is read, which RFC 6891 §6.2.5
-/// recommends sizing at 4096. `server.udp_payload_max` bounds replies and is
-/// no limit on what a client may ask: a query padded for privacy (RFC 8467)
-/// outgrows it while still deserving an answer.
+/// recommends sizing at 4096. hickory sizes its UDP receive buffer from the
+/// server's `max_payload_size`, so that must be at least this.
+/// `server.udp_payload_max` bounds replies and is no limit on what a client
+/// may ask: a query padded for privacy (RFC 8467) outgrows it while still
+/// deserving an answer.
 const UDP_RECEIVE_BUFFER: u16 = 4_096;
 
 /// The kernel caps this at `net.core.somaxconn`, so the system's limit
@@ -272,18 +273,18 @@ impl<F: Forward> Listener<F> {
         let transport = self.transport();
         let addr = self.addr;
 
-        let mut hickory_server = HickoryServer::new(self.handler);
-        let registered = match self.socket {
+        let mut hickory_server = HickoryServer::builder(self.handler)
+            .max_payload_size(UDP_RECEIVE_BUFFER)
+            .build();
+        match self.socket {
             BoundSocket::Udp(socket) => {
-                hickory_server.register_socket(socket, UDP_RECEIVE_BUFFER);
-                Ok(())
+                hickory_server.register(Udp::new(socket));
             }
             BoundSocket::Tcp {
                 listener,
                 idle_timeout,
             } => {
-                hickory_server.register_listener(listener, Some(idle_timeout), TCP_RESPONSE_QUEUE);
-                Ok(())
+                hickory_server.register(Tcp::new(listener).stream_timeout(Some(idle_timeout)));
             }
             // `tcp_idle_timeout` bounds every phase hickory times separately:
             // the handshake, each wait for the next query and reading one.
@@ -291,12 +292,21 @@ impl<F: Forward> Listener<F> {
                 listener,
                 idle_timeout,
                 certificate_resolver,
-            } => hickory_server.register_tls_listener(
-                listener,
-                Some(idle_timeout),
-                Some(idle_timeout),
-                certificate_resolver,
-            ),
+            } => {
+                let tls_config =
+                    default_tls_server_config(b"dot", certificate_resolver).map_err(|source| {
+                        ServerError::Start {
+                            transport,
+                            addr,
+                            source,
+                        }
+                    })?;
+                hickory_server.register(
+                    Tls::new(listener, Arc::new(tls_config))
+                        .handshake_timeout(Some(idle_timeout))
+                        .stream_timeout(Some(idle_timeout)),
+                );
+            }
             // No host name: the certificate already names the server, and
             // checking it again would refuse clients that reach it by address.
             BoundSocket::Doh {
@@ -304,21 +314,25 @@ impl<F: Forward> Listener<F> {
                 idle_timeout,
                 certificate_resolver,
                 path,
-            } => hickory_server.register_https_listener(
-                listener,
-                Some(idle_timeout),
-                Some(idle_timeout),
-                Some(idle_timeout),
-                certificate_resolver,
-                None,
-                path,
-            ),
-        };
-        registered.map_err(|source| ServerError::Start {
-            transport,
-            addr,
-            source,
-        })?;
+            } => {
+                let tls_config =
+                    default_tls_server_config(b"h2", certificate_resolver).map_err(|source| {
+                        ServerError::Start {
+                            transport,
+                            addr,
+                            source,
+                        }
+                    })?;
+                hickory_server.register(
+                    H2::new(listener, Arc::new(tls_config))
+                        .handshake_timeout(Some(idle_timeout))
+                        .idle_timeout(Some(idle_timeout))
+                        .request_timeout(Some(idle_timeout))
+                        .response_timeout(Some(idle_timeout))
+                        .query_path(path),
+                );
+            }
+        }
 
         // Only reported, not acted on: `block_until_done` borrows the server
         // for the whole select, and stopping it needs that borrow released.
