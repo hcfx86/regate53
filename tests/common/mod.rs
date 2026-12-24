@@ -18,9 +18,8 @@ use hickory_net::h2::HttpsClientStream;
 use hickory_net::runtime::TokioRuntimeProvider;
 use hickory_net::tls::default_provider;
 use hickory_net::xfer::DnsRequestSender;
-use hickory_proto::op::{
-    DnsRequest, DnsRequestOptions, Edns, Message, MessageType, Query, ResponseCode,
-};
+use hickory_net::{DnsRequest, DnsRequestOptions};
+use hickory_proto::op::{Edns, Message, MessageType, Query, ResponseCode};
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
@@ -565,14 +564,14 @@ pub(crate) async fn ask_dot(server: SocketAddr, request: &Message) -> Message {
 }
 
 pub(crate) async fn ask_doh(server: SocketAddr, request: &Message) -> Message {
-    let mut https_stream =
+    let https_stream =
         HttpsClientStream::builder(trusting_localhost_a(), TokioRuntimeProvider::new())
             .build(server, Arc::from("localhost"), Arc::from(DOH_PATH))
             .await
             .unwrap();
     let dns_request = DnsRequest::new(request.clone(), DnsRequestOptions::default());
     https_stream
-        .send_message(dns_request)
+        .send(dns_request)
         .next()
         .await
         .unwrap()
