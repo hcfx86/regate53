@@ -9,12 +9,12 @@ use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use futures_util::{Stream, StreamExt};
-use hickory_net::NetError;
 use hickory_net::runtime::TokioRuntimeProvider;
-use hickory_net::tcp::TcpClientStream;
+use hickory_net::tcp::TcpClientStreamBuilder;
 use hickory_net::udp::UdpClientStream;
-use hickory_net::xfer::{DnsHandle, DnsRequestSender};
-use hickory_proto::op::{DnsRequest, DnsRequestOptions, DnsResponse, Message, ResponseCode};
+use hickory_net::xfer::DnsRequestSender;
+use hickory_net::{DnsRequest, DnsRequestOptions, NetError};
+use hickory_proto::op::{DnsResponse, Message, ResponseCode};
 use tracing::{Instrument, Span, debug, debug_span, warn};
 
 use crate::error::ErrorChain;
@@ -148,8 +148,10 @@ impl Upstream {
         // The server and transport are already on the attempt and query spans.
         debug!("forwarding query");
 
-        // hickory replaces the query ID; `resolver` restores it.
-        let request = DnsRequest::new(query.clone(), request_options());
+        // hickory replaces the query ID; `resolver` restores it. Case
+        // randomization stays off: it would rewrite the query name we were
+        // asked to forward.
+        let request = DnsRequest::new(query.clone(), DnsRequestOptions::default());
 
         match transport {
             Transport::Udp => self.send_udp(server, request).await,
@@ -160,36 +162,25 @@ impl Upstream {
     async fn send_udp(&self, server: SocketAddr, request: DnsRequest) -> Result<Message> {
         // A socket per query: an unpredictable source port makes answers
         // hard to spoof.
-        let mut udp_stream = UdpClientStream::builder(server, self.runtime_provider.clone())
+        let udp_stream = UdpClientStream::builder(server, self.runtime_provider.clone())
             .with_timeout(Some(self.timeout))
             // Moving on to the next server replaces retrying this one.
             .with_max_retries(0)
             .build();
 
-        first_response(server, udp_stream.send_message(request)).await
+        first_response(server, udp_stream.send(request)).await
     }
 
     async fn send_tcp(&self, server: SocketAddr, request: DnsRequest) -> Result<Message> {
-        let bind_any: Option<SocketAddr> = None;
-        let hickory_default_limit: Option<usize> = None;
-
         // The timeout applies to connecting and to the exchange separately.
-        let tcp_exchange = TcpClientStream::exchange(
-            server,
-            bind_any,
-            self.timeout,
-            self.timeout,
-            hickory_default_limit,
-            self.runtime_provider.clone(),
-        )
-        .await
-        .map_err(|source| UpstreamError::Connect { server, source })?;
-
-        tcp_exchange
-            .send(request)
+        let tcp_exchange = TcpClientStreamBuilder::new(server, &self.runtime_provider)
+            .with_connect_timeout(self.timeout)
+            .with_request_timeout(self.timeout)
+            .connect()
             .await
-            .map(DnsResponse::into_message)
-            .map_err(|source| UpstreamError::Query { server, source })
+            .map_err(|source| UpstreamError::Connect { server, source })?;
+
+        first_response(server, tcp_exchange.send(request)).await
     }
 }
 
@@ -224,14 +215,6 @@ fn reports_failure(response: &Message) -> bool {
         response.metadata.response_code,
         ResponseCode::ServFail | ResponseCode::Refused
     )
-}
-
-/// Pins `case_randomization` off even though it's the default: turned on,
-/// it would rewrite the query name we were asked to forward.
-fn request_options() -> DnsRequestOptions {
-    let mut options = DnsRequestOptions::default();
-    options.case_randomization = false;
-    options
 }
 
 #[cfg(test)]
