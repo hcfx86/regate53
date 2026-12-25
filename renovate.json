@@ -84,6 +84,25 @@
       "prBodyNotes": [
         "A `metrics` version hickory-server doesn't use still builds, but hickory's metrics silently vanish: check `cargo tree -i metrics` shows one version before merging."
       ]
+    },
+    {
+      "description": "hickory-server still records into metrics 0.24, so bumping the family to 0.25 splits the global recorder and hickory's series vanish (serves_metrics_and_health_checks fails). Hold the whole family until hickory-dns main moves to metrics 0.25.",
+      "matchPackageNames": [
+        "metrics"
+      ],
+      "allowedVersions": "<0.25"
+    },
+    {
+      "matchPackageNames": [
+        "metrics-exporter-prometheus"
+      ],
+      "allowedVersions": "<0.19"
+    },
+    {
+      "matchPackageNames": [
+        "metrics-util"
+      ],
+      "allowedVersions": "<0.21"
     }
   ]
 }
