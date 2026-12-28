@@ -16,7 +16,7 @@ permissions: {}
 
 jobs:
   ci-build:
-    uses: hcfx86/hcf-workflows/.github/workflows/ci-build.yml@v3.0.1
+    uses: hcfx86/hcf-workflows/.github/workflows/ci-build.yml@v3.0.4
     permissions:
       contents: read
     with:
